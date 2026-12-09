@@ -12,6 +12,7 @@ from config.env import (
     load_project_env,
     parse_bool,
     parse_csv,
+    parse_float,
     parse_int,
 )
 
@@ -53,10 +54,14 @@ INSTALLED_APPS = [
     "apps.ingestion",
     "apps.parsing",
     "apps.knowledge_base",
+    "apps.knowledge_graph",
+    "apps.assistant",
+    "apps.operations",
 ]
 
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
+    "apps.operations.middleware.RequestObservabilityMiddleware",
     "corsheaders.middleware.CorsMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
@@ -189,11 +194,17 @@ FRONTEND_BASE_URL = os.getenv("FRONTEND_BASE_URL", "http://localhost:5173").rstr
 PASSWORD_RESET_TIMEOUT = parse_int("PASSWORD_RESET_TIMEOUT_SECONDS", 3600)
 
 
-# Storage & Repository Ingestion (Phase 3)
+# Storage & Repository Ingestion (Phase 3 / Streamlined Zero-Disk Mode)
 STORAGE_BACKEND = os.getenv("STORAGE_BACKEND", "local").strip().lower()
 LOCAL_STORAGE_ROOT = Path(
     os.getenv("LOCAL_STORAGE_ROOT", str(BASE_DIR / "storage"))
 ).resolve()
+INGESTION_STORE_RAW_FILES = parse_bool(
+    os.getenv("INGESTION_STORE_RAW_FILES"), default=False
+)
+INGESTION_AUTO_INDEX_ON_SYNC = parse_bool(
+    os.getenv("INGESTION_AUTO_INDEX_ON_SYNC"), default=True
+)
 
 INGESTION_MAX_FILE_SIZE_BYTES = parse_int(
     "INGESTION_MAX_FILE_SIZE_BYTES", 512 * 1024
@@ -227,3 +238,58 @@ EMBEDDING_API_KEY = os.getenv("EMBEDDING_API_KEY", "").strip()
 CLOUDFLARE_ACCOUNT_ID = os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip()
 EMBEDDING_BATCH_SIZE = parse_int("EMBEDDING_BATCH_SIZE", 32)
 EMBEDDING_TIMEOUT_SECONDS = parse_int("EMBEDDING_TIMEOUT_SECONDS", 30)
+
+# Chunking Configuration (Phase 5)
+CHUNKING_TARGET_TOKENS = parse_int("CHUNKING_TARGET_TOKENS", 350)
+CHUNKING_MAX_TOKENS = parse_int("CHUNKING_MAX_TOKENS", 512)
+CHUNKING_MIN_GROUP_TOKENS = parse_int("CHUNKING_MIN_GROUP_TOKENS", 80)
+CHUNKING_OVERLAP_TOKENS = parse_int("CHUNKING_OVERLAP_TOKENS", 40)
+CHUNKING_MAX_CHARS = parse_int("CHUNKING_MAX_CHARS", 8000)
+CHUNKING_VERSION = os.getenv("CHUNKING_VERSION", "1.0.0").strip() or "1.0.0"
+
+# Groq LLM & RAG Configuration (Phase 7) - never hardcode model IDs or keys
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+GROQ_BASE_URL = os.getenv("GROQ_BASE_URL", "https://api.groq.com/openai/v1").strip().rstrip("/")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "").strip()
+GROQ_TEMPERATURE = parse_float("GROQ_TEMPERATURE", 0.2, min_value=0.0, max_value=2.0)
+GROQ_MAX_TOKENS = parse_int("GROQ_MAX_TOKENS", 2048)
+GROQ_TIMEOUT_SECONDS = parse_int("GROQ_TIMEOUT_SECONDS", 30)
+
+RAG_TOP_K = parse_int("RAG_TOP_K", 8)
+RAG_MIN_SCORE = parse_float("RAG_MIN_SCORE", 0.0, min_value=0.0, max_value=1.0)
+RAG_HISTORY_MESSAGES = parse_int("RAG_HISTORY_MESSAGES", 6)
+
+# Security & Operational Hardening (Phase 10)
+DATA_UPLOAD_MAX_MEMORY_SIZE = parse_int("DATA_UPLOAD_MAX_MEMORY_SIZE", 10 * 1024 * 1024)
+FILE_UPLOAD_MAX_MEMORY_SIZE = parse_int("FILE_UPLOAD_MAX_MEMORY_SIZE", 10 * 1024 * 1024)
+SECURE_CONTENT_TYPE_NOSNIFF = True
+X_FRAME_OPTIONS = "DENY"
+SESSION_COOKIE_HTTPONLY = True
+CSRF_COOKIE_SAMESITE = JWT_REFRESH_COOKIE_SAMESITE
+if not DEBUG:
+    CSRF_COOKIE_SECURE = True
+    SESSION_COOKIE_SECURE = True
+    SECURE_HSTS_SECONDS = parse_int("SECURE_HSTS_SECONDS", 31536000)
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = True
+    SECURE_SSL_REDIRECT = parse_bool(os.getenv("DJANGO_SECURE_SSL_REDIRECT"), default=False)
+
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "formatters": {
+        "structured": {
+            "format": "%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+        },
+    },
+    "handlers": {
+        "console": {
+            "class": "logging.StreamHandler",
+            "formatter": "structured",
+        },
+    },
+    "loggers": {
+        "apps.operations": {"handlers": ["console"], "level": "INFO", "propagate": False},
+        "security.audit": {"handlers": ["console"], "level": "INFO", "propagate": False},
+        "django.request": {"handlers": ["console"], "level": "WARNING", "propagate": False},
+    },
+}

@@ -5,7 +5,11 @@ import re
 from dataclasses import dataclass
 from pathlib import PurePosixPath
 
-from core.ingestion.filters import detect_language, is_binary_content
+from core.ingestion.filters import (
+    detect_language,
+    is_binary_content,
+    is_supported_pdf_bytes,
+)
 
 CODE_LANGUAGES = frozenset(
     {
@@ -28,7 +32,6 @@ CODE_LANGUAGES = frozenset(
         "sql",
         "shell",
         "powershell",
-        "html",
         "css",
         "scss",
         "less",
@@ -38,7 +41,7 @@ CODE_LANGUAGES = frozenset(
     }
 )
 
-DOCUMENTATION_LANGUAGES = frozenset({"markdown", "restructuredtext", "pdf"})
+DOCUMENTATION_LANGUAGES = frozenset({"markdown", "restructuredtext", "pdf", "html"})
 CONFIG_LANGUAGES = frozenset(
     {"json", "yaml", "toml", "xml", "ini", "dotenv", "dockerfile", "makefile", "cmake", "procfile", "terraform"}
 )
@@ -99,6 +102,16 @@ def _looks_like_openapi(file_path: str, language: str, content: str) -> bool:
         except Exception:
             return False
     if language == "yaml":
+        try:
+            import yaml
+
+            parsed_yaml = yaml.safe_load(content)
+            if isinstance(parsed_yaml, dict) and (
+                "openapi" in parsed_yaml or "swagger" in parsed_yaml
+            ):
+                return True
+        except Exception:
+            pass
         head = content[:2048]
         if re.search(r"(?m)^(openapi|swagger)\s*:", head):
             return True
@@ -152,6 +165,22 @@ def inspect_file_for_parsing(
                 is_empty=False,
                 is_binary=False,
                 exceeds_max_size=True,
+            ),
+            "",
+        )
+
+    if is_supported_pdf_bytes(file_path, raw_bytes):
+        return (
+            FileDetection(
+                file_path=file_path,
+                extension=extension,
+                language="pdf",
+                document_type="documentation",
+                byte_size=byte_size,
+                line_count=0,
+                is_empty=byte_size == 0,
+                is_binary=False,
+                exceeds_max_size=False,
             ),
             "",
         )

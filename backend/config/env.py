@@ -38,6 +38,28 @@ def parse_int(name: str, default: int) -> int:
     return value
 
 
+def parse_float(
+    name: str,
+    default: float,
+    *,
+    min_value: float | None = None,
+    max_value: float | None = None,
+) -> float:
+    """Parse a float environment variable with optional bounds validation."""
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ImproperlyConfigured(f"Environment variable '{name}' must be a number.") from exc
+    if min_value is not None and value < min_value:
+        raise ImproperlyConfigured(f"Environment variable '{name}' must be >= {min_value}.")
+    if max_value is not None and value > max_value:
+        raise ImproperlyConfigured(f"Environment variable '{name}' must be <= {max_value}.")
+    return value
+
+
 def parse_csv(value: str | None) -> list[str]:
     """Split a comma-separated environment variable into stripped items."""
     if not value:

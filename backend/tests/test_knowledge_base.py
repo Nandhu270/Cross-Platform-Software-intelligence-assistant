@@ -564,8 +564,19 @@ def test_live_qdrant_collection_verification_and_roundtrip():
             query_dense=query_emb.dense,
             query_sparse=query_emb.sparse,
             limit=5,
+            metadata_filters={"language": "python"},
         )
         assert [h["payload"]["chunk_id"] for h in hybrid_hits] == ["live_c1"]
+
+        mismatch_filter_hits = qdrant.search_hybrid(
+            tenant_id="live_test_org_a",
+            project_id="live_test_proj_1",
+            query_dense=query_emb.dense,
+            query_sparse=query_emb.sparse,
+            limit=5,
+            metadata_filters={"language": "java"},
+        )
+        assert mismatch_filter_hits == []
     finally:
         qdrant.delete_chunks(
             tenant_id="live_test_org_a", project_id="live_test_proj_1", chunk_ids=["live_c1"]

@@ -256,7 +256,8 @@ def test_empty_file_unsupported_language_and_large_file_handling():
         file_path="README.md",
         raw_bytes=b"# Title\n\n## Architecture\nDetails here.\n",
     )
-    assert md_res.status == "fallback"
+    assert md_res.status == "parsed"
+    assert md_res.parser_name == "markdown_document_parser"
     assert md_res.document_type == "documentation"
     assert [(s.name, s.kind, s.start_line) for s in md_res.symbols] == [
         ("Title", "section", 1),

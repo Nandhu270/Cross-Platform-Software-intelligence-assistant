@@ -69,6 +69,7 @@ class QdrantService:
         self.sparse_vector_name = sparse_vector_name
         self.dense_dim = dense_dim
         self._client = client
+        self._indexed_payload_keys_cache: set[str] | None = None
 
     def _get_client(self) -> QdrantClient:
         if self._client is not None:
@@ -103,6 +104,105 @@ class QdrantService:
             )
         return QdrantServiceError(f"Qdrant operation '{action}' failed: {msg}")
 
+    def _get_indexed_payload_keys(self) -> set[str]:
+        """Inspect cached indexed payload fields (defaults to tenant_id and project_id)."""
+        if self._indexed_payload_keys_cache is not None:
+            return self._indexed_payload_keys_cache
+        try:
+            info = self._get_client().get_collection(collection_name=self.collection_name)
+            schema = info.payload_schema or {}
+            keys = set(schema.keys()) | {"tenant_id", "project_id"}
+        except Exception:
+            keys = {"tenant_id", "project_id"}
+        self._indexed_payload_keys_cache = keys
+        return keys
+
+    def ensure_collection(self, *, allow_create: bool = False) -> dict:
+        """Validate existing collection or create it if missing when allow_create=True."""
+        try:
+            client = self._get_client()
+            exists = client.collection_exists(collection_name=self.collection_name)
+        except Exception as exc:
+            raise self._handle_exception(exc, "ensure_collection") from exc
+
+        if exists:
+            return self.verify_collection_config()
+
+        if not allow_create:
+            raise QdrantConfigError(
+                f"Configured Qdrant collection '{self.collection_name}' does not exist."
+            )
+
+        try:
+            client.create_collection(
+                collection_name=self.collection_name,
+                vectors_config={
+                    self.dense_vector_name: models.VectorParams(
+                        size=self.dense_dim,
+                        distance=models.Distance.COSINE,
+                        datatype=models.Datatype.FLOAT32,
+                        on_disk=True,
+                        hnsw_config=models.HnswConfigDiff(
+                            m=0,
+                            payload_m=24,
+                            ef_construct=256,
+                        ),
+                    )
+                },
+                sparse_vectors_config={
+                    self.sparse_vector_name: models.SparseVectorParams(
+                        index=models.SparseIndexParams(on_disk=True)
+                    )
+                },
+            )
+            client.create_payload_index(
+                collection_name=self.collection_name,
+                field_name="tenant_id",
+                field_schema=models.KeywordIndexParams(
+                    type=models.KeywordIndexType.KEYWORD,
+                    on_disk=False,
+                    is_tenant=True,
+                ),
+            )
+            for key in ("project_id", "language", "source_type", "file_path", "document_type"):
+                client.create_payload_index(
+                    collection_name=self.collection_name,
+                    field_name=key,
+                    field_schema=models.PayloadSchemaType.KEYWORD,
+                )
+            self._indexed_payload_keys_cache = None
+            return {
+                "ok": True,
+                "created": True,
+                "collection_name": self.collection_name,
+            }
+        except Exception as exc:
+            raise self._handle_exception(exc, "ensure_collection") from exc
+
+    def _split_metadata_filters(
+        self, metadata_filters: dict | None
+    ) -> tuple[dict, dict]:
+        """Split metadata filters into server-indexed Qdrant filters vs post-query filters."""
+        if not metadata_filters:
+            return {}, {}
+        indexed_keys = self._get_indexed_payload_keys()
+        server_filters: dict = {}
+        post_filters: dict = {}
+        for k, v in metadata_filters.items():
+            if v is None or not str(v).strip():
+                continue
+            if k in indexed_keys:
+                server_filters[k] = str(v).strip()
+            else:
+                post_filters[k] = str(v).strip()
+        return server_filters, post_filters
+
+    @staticmethod
+    def _matches_post_filters(payload: dict, post_filters: dict) -> bool:
+        if not post_filters:
+            return True
+        return all(str(payload.get(k, "")) == str(v) for k, v in post_filters.items())
+
     def build_tenant_filter(
         self,
         *,
@@ -128,7 +228,7 @@ class QdrantService:
         ]
 
         if metadata_filters:
-            for key in ("source_type", "language", "file_path", "chunk_id"):
+            for key in ("source_type", "language", "file_path", "document_type", "chunk_id"):
                 val = metadata_filters.get(key)
                 if val is not None and str(val).strip():
                     conditions.append(
@@ -205,23 +305,25 @@ class QdrantService:
         elif sparse_cfg.index is not None and sparse_cfg.index.on_disk is False:
             mismatches.append("Sparse vector index on_disk is False, expected True.")
 
-        # 3. Verify payload indexes (tenant_id & project_id)
+        # 3. Verify payload indexes (tenant_id & project_id) on server Qdrant instances
+        is_local_memory = type(getattr(client, "_client", None)).__name__ == "QdrantLocal"
         payload_schema = info.payload_schema or {}
-        tenant_idx = payload_schema.get("tenant_id")
-        project_idx = payload_schema.get("project_id")
-        if tenant_idx is None:
-            mismatches.append("Missing payload index for 'tenant_id'.")
-        elif tenant_idx.data_type != models.PayloadSchemaType.KEYWORD:
-            mismatches.append(
-                f"tenant_id index type is {tenant_idx.data_type}, expected keyword."
-            )
+        if not is_local_memory:
+            tenant_idx = payload_schema.get("tenant_id")
+            project_idx = payload_schema.get("project_id")
+            if tenant_idx is None:
+                mismatches.append("Missing payload index for 'tenant_id'.")
+            elif tenant_idx.data_type != models.PayloadSchemaType.KEYWORD:
+                mismatches.append(
+                    f"tenant_id index type is {tenant_idx.data_type}, expected keyword."
+                )
 
-        if project_idx is None:
-            mismatches.append("Missing payload index for 'project_id'.")
-        elif project_idx.data_type != models.PayloadSchemaType.KEYWORD:
-            mismatches.append(
-                f"project_id index type is {project_idx.data_type}, expected keyword."
-            )
+            if project_idx is None:
+                mismatches.append("Missing payload index for 'project_id'.")
+            elif project_idx.data_type != models.PayloadSchemaType.KEYWORD:
+                mismatches.append(
+                    f"project_id index type is {project_idx.data_type}, expected keyword."
+                )
 
         if mismatches:
             raise QdrantCollectionMismatchError("; ".join(mismatches))
@@ -293,25 +395,30 @@ class QdrantService:
         metadata_filters: dict | None = None,
     ) -> list[dict]:
         """Retrieve stored chunk payloads strictly scoped to tenant_id and project_id."""
+        server_filters, post_filters = self._split_metadata_filters(metadata_filters)
         tenant_filter = self.build_tenant_filter(
             tenant_id=tenant_id,
             project_id=project_id,
-            metadata_filters=metadata_filters,
+            metadata_filters=server_filters,
         )
+        fetch_limit = limit * 4 if post_filters else limit
         try:
             records, _ = self._get_client().scroll(
                 collection_name=self.collection_name,
                 scroll_filter=tenant_filter,
-                limit=limit,
+                limit=fetch_limit,
                 with_payload=True,
                 with_vectors=False,
             )
         except Exception as exc:
             raise self._handle_exception(exc, "retrieve_chunks") from exc
 
-        return [
-            {"id": str(point.id), "payload": point.payload or {}} for point in records
+        results = [
+            {"id": str(point.id), "payload": point.payload or {}}
+            for point in records
+            if self._matches_post_filters(point.payload or {}, post_filters)
         ]
+        return results[:limit]
 
     def delete_chunks(
         self, *, tenant_id: str, project_id: str, chunk_ids: list[str]
@@ -397,24 +504,26 @@ class QdrantService:
         metadata_filters: dict | None = None,
     ) -> list[dict]:
         """Run dense vector similarity search with mandatory tenant/project filters."""
+        server_filters, post_filters = self._split_metadata_filters(metadata_filters)
         tenant_filter = self.build_tenant_filter(
             tenant_id=tenant_id,
             project_id=project_id,
-            metadata_filters=metadata_filters,
+            metadata_filters=server_filters,
         )
+        fetch_limit = max(limit * 5, limit) if post_filters else limit
         try:
             response = self._get_client().query_points(
                 collection_name=self.collection_name,
                 query=query_dense,
                 using=self.dense_vector_name,
                 query_filter=tenant_filter,
-                limit=limit,
+                limit=fetch_limit,
                 with_payload=True,
             )
         except Exception as exc:
             raise self._handle_exception(exc, "search_dense") from exc
 
-        return self._format_points(response.points)
+        return self._format_points(response.points, post_filters=post_filters, limit=limit)
 
     def search_sparse(
         self,
@@ -426,13 +535,15 @@ class QdrantService:
         metadata_filters: dict | None = None,
     ) -> list[dict]:
         """Run sparse lexical search with mandatory tenant/project filters."""
+        server_filters, post_filters = self._split_metadata_filters(metadata_filters)
         tenant_filter = self.build_tenant_filter(
             tenant_id=tenant_id,
             project_id=project_id,
-            metadata_filters=metadata_filters,
+            metadata_filters=server_filters,
         )
         if not query_sparse.indices:
             return []
+        fetch_limit = max(limit * 5, limit) if post_filters else limit
         try:
             response = self._get_client().query_points(
                 collection_name=self.collection_name,
@@ -442,13 +553,13 @@ class QdrantService:
                 ),
                 using=self.sparse_vector_name,
                 query_filter=tenant_filter,
-                limit=limit,
+                limit=fetch_limit,
                 with_payload=True,
             )
         except Exception as exc:
             raise self._handle_exception(exc, "search_sparse") from exc
 
-        return self._format_points(response.points)
+        return self._format_points(response.points, post_filters=post_filters, limit=limit)
 
     def search_hybrid(
         self,
@@ -462,10 +573,11 @@ class QdrantService:
         metadata_filters: dict | None = None,
     ) -> list[dict]:
         """Run RRF hybrid dense + sparse search with mandatory tenant/project filters."""
+        server_filters, post_filters = self._split_metadata_filters(metadata_filters)
         tenant_filter = self.build_tenant_filter(
             tenant_id=tenant_id,
             project_id=project_id,
-            metadata_filters=metadata_filters,
+            metadata_filters=server_filters,
         )
         if not query_sparse.indices:
             return self.search_dense(
@@ -476,7 +588,8 @@ class QdrantService:
                 metadata_filters=metadata_filters,
             )
 
-        effective_prefetch = max(limit, prefetch_limit)
+        fetch_limit = max(limit * 5, limit) if post_filters else limit
+        effective_prefetch = max(fetch_limit, prefetch_limit)
         try:
             response = self._get_client().query_points(
                 collection_name=self.collection_name,
@@ -499,24 +612,28 @@ class QdrantService:
                 ],
                 query=models.FusionQuery(fusion=models.Fusion.RRF),
                 query_filter=tenant_filter,
-                limit=limit,
+                limit=fetch_limit,
                 with_payload=True,
             )
         except Exception as exc:
             raise self._handle_exception(exc, "search_hybrid") from exc
 
-        return self._format_points(response.points)
+        return self._format_points(response.points, post_filters=post_filters, limit=limit)
 
-    @staticmethod
-    def _format_points(points) -> list[dict]:
-        return [
+    @classmethod
+    def _format_points(
+        cls, points, *, post_filters: dict | None = None, limit: int | None = None
+    ) -> list[dict]:
+        formatted = [
             {
                 "id": str(point.id),
                 "score": float(point.score) if point.score is not None else 0.0,
                 "payload": point.payload or {},
             }
             for point in points
+            if cls._matches_post_filters(point.payload or {}, post_filters or {})
         ]
+        return formatted[:limit] if limit is not None else formatted
 
 
 def get_qdrant_service() -> QdrantService:

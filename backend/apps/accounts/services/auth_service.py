@@ -10,6 +10,9 @@ from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework_simplejwt.serializers import TokenRefreshSerializer
 from rest_framework_simplejwt.tokens import RefreshToken
 
+from apps.accounts.models import User
+from apps.operations.models import AuditOutcome
+from apps.operations.services.audit_service import record_audit_event
 from config.exceptions import ServiceError
 
 User = get_user_model()
@@ -51,6 +54,13 @@ def register_user(*, email: str, password: str, full_name: str, job_title: str =
         full_name=full_name.strip(),
         job_title=job_title.strip(),
     )
+    record_audit_event(
+        action="auth.register",
+        outcome=AuditOutcome.SUCCESS,
+        actor=user,
+        resource_type="user",
+        resource_id=str(user.id),
+    )
     return issue_tokens_for_user(user)
 
 
@@ -59,12 +69,26 @@ def authenticate_user(*, email: str, password: str, request=None) -> AuthTokens:
     normalized_email = User.objects.normalize_email(email).strip().lower()
     user = authenticate(request=request, username=normalized_email, password=password)
     if user is None:
+        record_audit_event(
+            action="auth.login_failed",
+            outcome=AuditOutcome.DENIED,
+            actor_email=normalized_email,
+            request=request,
+            details={"reason": "invalid_credentials"},
+        )
         raise ServiceError(
             message="Invalid email or password.",
             code="invalid_credentials",
             status_code=status.HTTP_401_UNAUTHORIZED,
         )
     if not user.is_active:
+        record_audit_event(
+            action="auth.login_failed",
+            outcome=AuditOutcome.DENIED,
+            actor_email=normalized_email,
+            request=request,
+            details={"reason": "account_inactive"},
+        )
         raise ServiceError(
             message="This account is inactive.",
             code="account_inactive",
@@ -73,6 +97,14 @@ def authenticate_user(*, email: str, password: str, request=None) -> AuthTokens:
 
     user.last_login = timezone.now()
     user.save(update_fields=["last_login"])
+    record_audit_event(
+        action="auth.login",
+        outcome=AuditOutcome.SUCCESS,
+        actor=user,
+        request=request,
+        resource_type="user",
+        resource_id=str(user.id),
+    )
     return issue_tokens_for_user(user)
 
 

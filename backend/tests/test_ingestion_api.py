@@ -177,11 +177,12 @@ def test_mixed_language_repo_ingestion_filtering_binary_and_large(
     assert by_path["data/raw.dat"]["processing_status"] == FileProcessingStatus.SKIPPED_BINARY
     assert by_path["data/huge.txt"]["processing_status"] == FileProcessingStatus.SKIPPED_LARGE
 
-    # Read stored content for src/app.py
+    # Zero-disk verification: no raw source files stored on disk; chunks serve content cleanly
+    assert list(tmp_path.rglob("*")) == []
     py_file_id = by_path["src/app.py"]["id"]
     content_resp = client.get(f"/api/repositories/{repo['id']}/files/{py_file_id}/content/")
     assert content_resp.status_code == 200
-    assert content_resp.json()["content"] == "def main():\n    return 1\n"
+    assert content_resp.json()["content"].strip() == "def main():\n    return 1"
 
     # Skipped binary file content is not stored
     png_file_id = by_path["assets/logo.png"]["id"]

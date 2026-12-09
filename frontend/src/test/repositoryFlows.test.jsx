@@ -4,6 +4,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { authApi } from '../api/authApi';
 import { ingestionApi } from '../api/ingestionApi';
+import { knowledgeBaseApi } from '../api/knowledgeBaseApi';
 import { organizationApi } from '../api/organizationApi';
 import { projectApi } from '../api/projectApi';
 import { AuthProvider } from '../context/AuthContext';
@@ -62,6 +63,14 @@ vi.mock('../api/ingestionApi', () => ({
     deleteRepository: vi.fn(),
     listRepositoryFiles: vi.fn(),
     getSourceFileContent: vi.fn(),
+  },
+}));
+
+vi.mock('../api/knowledgeBaseApi', () => ({
+  knowledgeBaseApi: {
+    getRepositoryIndexStatus: vi.fn(),
+    indexRepository: vi.fn(),
+    listRepositoryChunks: vi.fn(),
   },
 }));
 
@@ -201,10 +210,16 @@ describe('Phase 3 Repository Connection & Details UI', () => {
       file: { id: 'file-1', file_path: 'src/app.py' },
       content: 'print("hello from repo")',
     });
+    knowledgeBaseApi.getRepositoryIndexStatus.mockResolvedValue({
+      indexed_count: 5,
+      failed_count: 0,
+      pending_count: 0,
+    });
 
     renderApp('/repositories/repo-2');
 
     expect(await screen.findByText('acme/service')).toBeInTheDocument();
+    expect(screen.getByText(/VectorDB: 5 indexed/i)).toBeInTheDocument();
     expect(screen.getByText(/last ingestion error: github api rate limit exceeded\./i)).toBeInTheDocument();
     expect(screen.getByText('src/app.py')).toBeInTheDocument();
     expect(screen.getByText('assets/logo.png')).toBeInTheDocument();

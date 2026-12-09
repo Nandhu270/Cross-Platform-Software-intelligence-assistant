@@ -5,6 +5,8 @@ from rest_framework import status
 
 from apps.ingestion.models import FileProcessingStatus, SourceFile
 from apps.ingestion.services.ingestion_service import get_repository_for_user
+from apps.operations.models import PipelineStage
+from apps.operations.services.pipeline_tracker import track_pipeline_run
 from apps.organizations.models import OrganizationRole
 from apps.parsing.models import ParseStatus, ParsedDocument
 from config.exceptions import ServiceError
@@ -47,78 +49,89 @@ def parse_repository_documents(
     )
 
     parsed_docs: list[ParsedDocument] = []
-    for sf in source_files:
-        existing = ParsedDocument.objects.filter(source_file=sf).first()
-        if (
-            existing is not None
-            and existing.content_hash
-            and existing.content_hash == sf.content_hash
-            and existing.source_commit_sha == sf.source_commit_sha
-            and existing.status in {ParseStatus.PARSED, ParseStatus.PARTIAL, ParseStatus.FALLBACK, ParseStatus.EMPTY}
-        ):
-            parsed_docs.append(existing)
-            continue
+    with track_pipeline_run(
+        project=repository.project,
+        repository=repository,
+        user=user,
+        stage=PipelineStage.PARSING,
+    ) as tracker:
+        for sf in source_files:
+            existing = ParsedDocument.objects.filter(source_file=sf).first()
+            if (
+                existing is not None
+                and existing.content_hash
+                and existing.content_hash == sf.content_hash
+                and existing.source_commit_sha == sf.source_commit_sha
+                and existing.status in {ParseStatus.PARSED, ParseStatus.PARTIAL, ParseStatus.FALLBACK, ParseStatus.EMPTY}
+            ):
+                parsed_docs.append(existing)
+                tracker.items_skipped += 1
+                continue
 
-        base_meta = {
-            "repository_id": str(repository.id),
-            "project_id": str(repository.project_id),
-            "organization_id": str(repository.project.organization_id),
-            "source_commit_sha": sf.source_commit_sha,
-            "content_hash": sf.content_hash,
-        }
-
-        try:
-            raw_bytes = storage_backend.read(sf.storage_key)
-            parse_result = parse_source_content(
-                document_id=str(sf.id),
-                file_path=sf.file_path,
-                raw_bytes=raw_bytes,
-                max_file_size_bytes=max_parse_bytes,
-                source_metadata=base_meta,
-                registry=registry,
-            )
-        except StorageError as exc:
-            parse_result = validate_parse_result(
-                ParseResult(
-                    document_id=str(sf.id),
-                    file_path=sf.file_path,
-                    language=sf.detected_language or "unknown",
-                    document_type="unknown",
-                    symbols=[],
-                    imports=[],
-                    source_metadata=base_meta,
-                    parser_name="storage_reader",
-                    parser_version="1.0.0",
-                    status=ParseStatus.FAILED,
-                    errors=[
-                        ParseErrorRecord(
-                            message=f"Unable to read stored source file: {exc}",
-                            severity="error",
-                        )
-                    ],
-                )
-            )
-
-        payload = parse_result.to_dict()
-        doc, _ = ParsedDocument.objects.update_or_create(
-            source_file=sf,
-            defaults={
-                "repository": repository,
-                "file_path": parse_result.file_path,
-                "language": parse_result.language,
-                "document_type": parse_result.document_type,
-                "parser_name": parse_result.parser_name,
-                "parser_version": parse_result.parser_version,
-                "status": parse_result.status,
-                "symbols_count": len(parse_result.symbols),
-                "imports_count": len(parse_result.imports),
-                "errors_count": len(parse_result.errors),
+            base_meta = {
+                "repository_id": str(repository.id),
+                "project_id": str(repository.project_id),
+                "organization_id": str(repository.project.organization_id),
                 "source_commit_sha": sf.source_commit_sha,
                 "content_hash": sf.content_hash,
-                "parsed_payload": payload,
-            },
-        )
-        parsed_docs.append(doc)
+            }
+
+            try:
+                raw_bytes = storage_backend.read(sf.storage_key)
+                parse_result = parse_source_content(
+                    document_id=str(sf.id),
+                    file_path=sf.file_path,
+                    raw_bytes=raw_bytes,
+                    max_file_size_bytes=max_parse_bytes,
+                    source_metadata=base_meta,
+                    registry=registry,
+                )
+            except StorageError as exc:
+                parse_result = validate_parse_result(
+                    ParseResult(
+                        document_id=str(sf.id),
+                        file_path=sf.file_path,
+                        language=sf.detected_language or "unknown",
+                        document_type="unknown",
+                        symbols=[],
+                        imports=[],
+                        source_metadata=base_meta,
+                        parser_name="storage_reader",
+                        parser_version="1.0.0",
+                        status=ParseStatus.FAILED,
+                        errors=[
+                            ParseErrorRecord(
+                                message=f"Unable to read stored source file: {exc}",
+                                severity="error",
+                            )
+                        ],
+                    )
+                )
+
+            payload = parse_result.to_dict()
+            doc, _ = ParsedDocument.objects.update_or_create(
+                source_file=sf,
+                defaults={
+                    "repository": repository,
+                    "file_path": parse_result.file_path,
+                    "language": parse_result.language,
+                    "document_type": parse_result.document_type,
+                    "parser_name": parse_result.parser_name,
+                    "parser_version": parse_result.parser_version,
+                    "status": parse_result.status,
+                    "symbols_count": len(parse_result.symbols),
+                    "imports_count": len(parse_result.imports),
+                    "errors_count": len(parse_result.errors),
+                    "source_commit_sha": sf.source_commit_sha,
+                    "content_hash": sf.content_hash,
+                    "parsed_payload": payload,
+                },
+            )
+            parsed_docs.append(doc)
+            if parse_result.status == ParseStatus.FAILED:
+                tracker.items_failed += 1
+            else:
+                tracker.items_processed += 1
 
     return parsed_docs
 

@@ -7,7 +7,17 @@ VALID_PARSE_STATUSES = frozenset(
 )
 
 VALID_DOCUMENT_TYPES = frozenset(
-    {"code", "documentation", "api_spec", "config", "text", "unknown"}
+    {
+        "code",
+        "documentation",
+        "api_spec",
+        "config",
+        "jira_issue",
+        "pull_request",
+        "commit",
+        "text",
+        "unknown",
+    }
 )
 
 

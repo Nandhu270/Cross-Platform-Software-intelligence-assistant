@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { ingestionApi } from '../api/ingestionApi';
+import { knowledgeBaseApi } from '../api/knowledgeBaseApi';
 import { Alert } from '../components/common/Alert';
 import { LoadingSpinner } from '../components/common/LoadingSpinner';
 import { AppLayout } from '../components/layout/AppLayout';
@@ -8,10 +9,16 @@ import { extractApiError } from '../utils/validators';
 
 export function RepositoryDetailPage() {
   const { repoId } = useParams();
+  const [searchParams] = useSearchParams();
   const navigate = useNavigate();
+
+  const targetFileId = searchParams.get('fileId') || '';
+  const highlightStartLine = Number(searchParams.get('startLine') || 0);
+  const highlightEndLine = Number(searchParams.get('endLine') || 0);
 
   const [repository, setRepository] = useState(null);
   const [files, setFiles] = useState([]);
+  const [indexStatus, setIndexStatus] = useState(null);
   const [statusFilter, setStatusFilter] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
 
@@ -21,6 +28,7 @@ export function RepositoryDetailPage() {
 
   const [loading, setLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
+  const [indexing, setIndexing] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
@@ -29,15 +37,17 @@ export function RepositoryDetailPage() {
     setLoading(true);
     setError('');
     try {
-      const [repoData, fileList] = await Promise.all([
+      const [repoData, fileList, vectorStats] = await Promise.all([
         ingestionApi.getRepository(repoId),
         ingestionApi.listRepositoryFiles(repoId, {
           ...(statusFilter ? { status: statusFilter } : {}),
           ...(searchQuery.trim() ? { q: searchQuery.trim() } : {}),
         }),
+        knowledgeBaseApi.getRepositoryIndexStatus(repoId).catch(() => null),
       ]);
       setRepository(repoData);
       setFiles(fileList);
+      setIndexStatus(vectorStats);
     } catch (err) {
       setError(extractApiError(err).message);
     } finally {
@@ -60,9 +70,13 @@ export function RepositoryDetailPage() {
     try {
       const updated = await ingestionApi.syncRepository(repoId);
       setRepository(updated);
-      const refreshedFiles = await ingestionApi.listRepositoryFiles(repoId);
+      const [refreshedFiles, vectorStats] = await Promise.all([
+        ingestionApi.listRepositoryFiles(repoId),
+        knowledgeBaseApi.getRepositoryIndexStatus(repoId).catch(() => null),
+      ]);
       setFiles(refreshedFiles);
-      setSuccess(`Synchronized ${updated.repository_identifier}.`);
+      setIndexStatus(vectorStats);
+      setSuccess(`Synchronized, chunked, and updated ${updated.repository_identifier}.`);
     } catch (err) {
       setError(extractApiError(err).message);
       const latestRepo = await ingestionApi.getRepository(repoId).catch(() => null);
@@ -71,6 +85,23 @@ export function RepositoryDetailPage() {
       }
     } finally {
       setSyncing(false);
+    }
+  }
+
+  async function handleIndexToVectorDb() {
+    setIndexing(true);
+    setError('');
+    setSuccess('');
+    try {
+      const res = await knowledgeBaseApi.indexRepository(repoId);
+      setIndexStatus(res);
+      setSuccess(
+        `Indexed ${res.indexed_count} chunks to Qdrant (${res.skipped_count} unchanged skipped).`
+      );
+    } catch (err) {
+      setError(extractApiError(err).message);
+    } finally {
+      setIndexing(false);
     }
   }
 
@@ -91,7 +122,7 @@ export function RepositoryDetailPage() {
     }
   }
 
-  async function handlePreviewFile(file) {
+  const handlePreviewFile = useCallback(async (file) => {
     if (file.processing_status !== 'stored') {
       return;
     }
@@ -107,7 +138,17 @@ export function RepositoryDetailPage() {
     } finally {
       setLoadingContent(false);
     }
-  }
+  }, [repoId]);
+
+  useEffect(() => {
+    if (!targetFileId || files.length === 0) {
+      return;
+    }
+    const matched = files.find((item) => item.id === targetFileId);
+    if (matched && selectedFile?.id !== matched.id) {
+      handlePreviewFile(matched);
+    }
+  }, [targetFileId, files, selectedFile?.id, handlePreviewFile]);
 
   return (
     <AppLayout>
@@ -146,19 +187,40 @@ export function RepositoryDetailPage() {
                   </p>
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <span className="rounded-full border border-slate-700 bg-slate-800 px-3 py-1 text-xs font-medium capitalize text-slate-200">
                     Status: {repository.connection_status}
                   </span>
+                  {indexStatus && (
+                    <span className="rounded-full border border-emerald-500/40 bg-emerald-950/50 px-3 py-1 text-xs font-medium text-emerald-200">
+                      VectorDB: {indexStatus.indexed_count} indexed
+                    </span>
+                  )}
+                  <Link
+                    to={`/projects/${repository.project_id}/chat`}
+                    className="rounded-lg border border-indigo-500/50 bg-indigo-950/60 px-3.5 py-1.5 text-xs font-semibold text-indigo-200 hover:bg-indigo-900/60 transition"
+                  >
+                    AI Assistant
+                  </Link>
                   {canSync && (
-                    <button
-                      type="button"
-                      onClick={handleSync}
-                      disabled={syncing}
-                      className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-60 transition"
-                    >
-                      {syncing ? 'Syncing...' : 'Re-sync'}
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        onClick={handleIndexToVectorDb}
+                        disabled={indexing || syncing}
+                        className="rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-1.5 text-xs font-semibold text-slate-100 hover:bg-slate-700 disabled:opacity-60 transition"
+                      >
+                        {indexing ? 'Indexing...' : 'Re-index VectorDB'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleSync}
+                        disabled={syncing || indexing}
+                        className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-500 disabled:opacity-60 transition"
+                      >
+                        {syncing ? 'Syncing...' : 'Re-sync'}
+                      </button>
+                    </>
                   )}
                   {canDelete && (
                     <button
@@ -317,9 +379,30 @@ export function RepositoryDetailPage() {
                 {loadingContent ? (
                   <LoadingSpinner label="Reading stored content..." />
                 ) : (
-                  <pre className="max-h-96 overflow-auto rounded-xl border border-slate-800 bg-slate-950 p-4 font-mono text-xs text-slate-200">
-                    {selectedContent}
-                  </pre>
+                  <div className="max-h-96 overflow-auto rounded-xl border border-slate-800 bg-slate-950 p-3 font-mono text-xs text-slate-200">
+                    {selectedContent.split('\n').map((line, idx) => {
+                      const lineNum = idx + 1;
+                      const isHighlighted =
+                        highlightStartLine > 0 &&
+                        lineNum >= highlightStartLine &&
+                        lineNum <= (highlightEndLine || highlightStartLine);
+                      return (
+                        <div
+                          key={lineNum}
+                          className={`flex gap-3 px-2 py-0.5 ${
+                            isHighlighted
+                              ? 'border-l-2 border-indigo-400 bg-indigo-500/20 text-white'
+                              : ''
+                          }`}
+                        >
+                          <span className="w-10 shrink-0 select-none text-right text-slate-500">
+                            {lineNum}
+                          </span>
+                          <span className="whitespace-pre">{line}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
                 )}
               </section>
             )}

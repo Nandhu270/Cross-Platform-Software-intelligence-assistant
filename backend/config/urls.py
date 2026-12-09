@@ -22,5 +22,8 @@ urlpatterns = [
     path("api/projects/", include("apps.projects.urls")),
     path("api/parsing/", include("apps.parsing.urls")),
     path("api/knowledge-base/", include("apps.knowledge_base.urls")),
+    path("api/graph/", include("apps.knowledge_graph.urls")),
+    path("api/assistant/", include("apps.assistant.urls")),
+    path("api/ops/", include("apps.operations.urls")),
     path("api/", include("apps.ingestion.urls")),
 ]

@@ -16,8 +16,8 @@ class ParserRegistry:
         self._code_parsers.append(parser)
 
     def register_document_parser(self, parser: BaseDocumentParser) -> None:
-        """Register a specialized document/API specification parser."""
-        self._document_parsers.append(parser)
+        """Register a specialized document/API specification parser (newest takes precedence)."""
+        self._document_parsers.insert(0, parser)
 
     def list_registered_parsers(self) -> list[dict]:
         """Return metadata about currently registered parsers."""
@@ -54,7 +54,14 @@ class ParserRegistry:
 
     def resolve(self, *, language: str, document_type: str, file_path: str) -> BaseParser:
         """Resolve the most specific parser for the input, falling back when unsupported."""
-        if document_type in {"documentation", "api_spec"}:
+        if document_type in {
+            "documentation",
+            "api_spec",
+            "config",
+            "jira_issue",
+            "pull_request",
+            "commit",
+        }:
             for doc_parser in self._document_parsers:
                 if doc_parser.can_parse(
                     language=language, document_type=document_type, file_path=file_path

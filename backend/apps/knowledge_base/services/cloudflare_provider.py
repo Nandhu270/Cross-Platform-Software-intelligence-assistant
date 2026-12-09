@@ -29,7 +29,13 @@ class EmbeddingAPIError(EmbeddingError):
 class EmbeddingProvider(ABC):
     """Abstract provider interface for dense text embeddings."""
 
+    provider_name: str
+    model_name: str
+    model_version: str
     dimensions: int
+    distance_metric: str
+    max_input_chars: int
+    max_batch_size: int
 
     @abstractmethod
     def embed_texts(self, texts: list[str]) -> list[list[float]]:
@@ -46,6 +52,10 @@ class EmbeddingProvider(ABC):
 class CloudflareBgeM3Provider(EmbeddingProvider):
     """Cloudflare Workers AI REST client for @cf/baai/bge-m3 (1024-dim dense)."""
 
+    provider_name = "cloudflare"
+    model_version = "bge-m3-v1"
+    distance_metric = "Cosine"
+
     def __init__(
         self,
         *,
@@ -54,6 +64,8 @@ class CloudflareBgeM3Provider(EmbeddingProvider):
         model: str = "@cf/baai/bge-m3",
         dimensions: int = 1024,
         batch_size: int = 32,
+        max_batch_size: int = 100,
+        max_input_chars: int = 32000,
         timeout_seconds: int = 30,
         base_url: str = "https://api.cloudflare.com/client/v4",
         http_client: httpx.Client | None = None,
@@ -61,8 +73,11 @@ class CloudflareBgeM3Provider(EmbeddingProvider):
         self.account_id = (account_id or "").strip()
         self.api_key = (api_key or "").strip()
         self.model = (model or "@cf/baai/bge-m3").strip()
+        self.model_name = self.model
         self.dimensions = dimensions
-        self.batch_size = max(1, batch_size)
+        self.max_batch_size = max(1, max_batch_size)
+        self.batch_size = min(max(1, batch_size), self.max_batch_size)
+        self.max_input_chars = max(256, max_input_chars)
         self.timeout_seconds = timeout_seconds
         self.base_url = base_url.rstrip("/")
         self._external_client = http_client
@@ -94,6 +109,11 @@ class CloudflareBgeM3Provider(EmbeddingProvider):
             if not isinstance(item, str) or not item.strip():
                 raise EmbeddingError(
                     f"Input text at index {idx} must be a non-empty string."
+                )
+            if len(item) > self.max_input_chars:
+                raise EmbeddingError(
+                    f"Input text at index {idx} ({len(item)} chars) exceeds "
+                    f"max_input_chars ({self.max_input_chars})."
                 )
             cleaned.append(item)
 

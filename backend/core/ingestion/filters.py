@@ -78,7 +78,6 @@ BINARY_EXTENSIONS = frozenset(
         ".ico",
         ".bmp",
         ".tiff",
-        ".pdf",
         ".doc",
         ".docx",
         ".xls",
@@ -148,6 +147,7 @@ EXTENSION_LANGUAGE_MAP = {
     ".xml": "xml",
     ".md": "markdown",
     ".mdx": "markdown",
+    ".pdf": "pdf",
     ".rst": "restructuredtext",
     ".txt": "text",
     ".ini": "ini",
@@ -228,6 +228,14 @@ def has_binary_extension(file_path: str) -> bool:
     """Return True if the file extension indicates a known binary/archive/media file."""
     ext = PurePosixPath(file_path).suffix.lower()
     return ext in BINARY_EXTENSIONS
+
+
+def is_supported_pdf_bytes(file_path: str, raw_bytes: bytes) -> bool:
+    """Return True if path has .pdf extension and payload starts with PDF header signature."""
+    ext = PurePosixPath(file_path).suffix.lower()
+    if ext != ".pdf" or not raw_bytes:
+        return False
+    return b"%PDF-" in raw_bytes[:1024]
 
 
 def is_binary_content(raw_bytes: bytes) -> bool:

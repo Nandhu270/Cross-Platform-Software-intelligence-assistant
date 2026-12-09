@@ -5,19 +5,37 @@ from core.parsing.adapters.java_adapter import JavaTreeSitterParser
 from core.parsing.adapters.javascript_adapter import JavaScriptTreeSitterParser
 from core.parsing.adapters.python_adapter import PythonTreeSitterParser
 from core.parsing.detectors import inspect_file_for_parsing
+from core.parsing.document_parsers import (
+    CommitRecordParser,
+    HtmlDocumentParser,
+    JiraIssueParser,
+    JsonYamlDocumentParser,
+    MarkdownDocumentParser,
+    OpenApiDocumentParser,
+    PdfDocumentParser,
+    PullRequestParser,
+)
 from core.parsing.fallback_parser import GenericFallbackParser
 from core.parsing.models import ParseErrorRecord, ParseResult, validate_parse_result
 from core.parsing.registry import ParserRegistry
 
 
 def build_default_parser_registry() -> ParserRegistry:
-    """Instantiate the default extensible parser registry."""
+    """Instantiate the default extensible parser registry across code, docs, API specs, and records."""
     fallback = GenericFallbackParser()
     registry = ParserRegistry(fallback_parser=fallback)
     registry.register_code_parser(PythonTreeSitterParser())
     registry.register_code_parser(JavaScriptTreeSitterParser())
     registry.register_code_parser(JavaTreeSitterParser())
     registry.register_code_parser(CppTreeSitterParser())
+    registry.register_document_parser(MarkdownDocumentParser())
+    registry.register_document_parser(HtmlDocumentParser())
+    registry.register_document_parser(PdfDocumentParser())
+    registry.register_document_parser(OpenApiDocumentParser())
+    registry.register_document_parser(JsonYamlDocumentParser())
+    registry.register_document_parser(JiraIssueParser())
+    registry.register_document_parser(PullRequestParser())
+    registry.register_document_parser(CommitRecordParser())
     return registry
 
 
@@ -101,14 +119,24 @@ def parse_source_content(
     )
 
     try:
-        result = parser.parse(
-            document_id=document_id,
-            file_path=file_path,
-            content=text,
-            language=detection.language,
-            document_type=detection.document_type,
-            source_metadata=meta,
-        )
+        if detection.language == "pdf" and hasattr(parser, "parse_bytes"):
+            result = parser.parse_bytes(
+                document_id=document_id,
+                file_path=file_path,
+                raw_bytes=raw_bytes,
+                language=detection.language,
+                document_type=detection.document_type,
+                source_metadata=meta,
+            )
+        else:
+            result = parser.parse(
+                document_id=document_id,
+                file_path=file_path,
+                content=text,
+                language=detection.language,
+                document_type=detection.document_type,
+                source_metadata=meta,
+            )
         return validate_parse_result(result)
     except Exception as exc:
         # Never silently discard failed files; attempt generic fallback and record error.

@@ -3,9 +3,10 @@
 import hashlib
 
 from django.db import transaction
+from django.utils import timezone
 from rest_framework import status
 
-from apps.knowledge_base.models import VectorIndexEntry
+from apps.knowledge_base.models import IndexingStatus, VectorIndexEntry
 from apps.knowledge_base.services.cloudflare_provider import (
     EmbeddingAuthError,
     EmbeddingConfigError,
@@ -130,6 +131,7 @@ def index_project_chunks(
     except Exception as exc:
         raise _map_vector_error(exc) from exc
 
+    now = timezone.now()
     with transaction.atomic():
         for chunk, point_id in zip(chunks, point_ids, strict=True):
             content_hash = hashlib.sha256(chunk["content"].encode("utf-8")).hexdigest()
@@ -142,6 +144,9 @@ def index_project_chunks(
                     "language": chunk.get("language", "unknown"),
                     "file_path": chunk.get("file_path", ""),
                     "content_hash": content_hash,
+                    "indexing_status": IndexingStatus.INDEXED,
+                    "last_error": "",
+                    "indexed_at": now,
                 },
             )
 
@@ -210,42 +215,77 @@ def search_project_knowledge(
     embedding_service: EmbeddingService | None = None,
     qdrant_service: QdrantService | None = None,
 ) -> list[dict]:
-    """Perform tenant- and project-isolated dense, sparse, or hybrid search."""
+    """Perform tenant-, project-, and role-permission-isolated dense, sparse, or hybrid search."""
     project = get_project_for_user(user=user, project_id=project_id)
+    membership = resolve_organization_membership(
+        user=user,
+        organization_id=project.organization_id,
+    )
+    user_role = membership.role
     tenant_id = str(project.organization_id)
     project_id_str = str(project.id)
 
     embedder = embedding_service or get_embedding_service()
     qdrant = qdrant_service or get_qdrant_service()
 
+    # Keep Qdrant Filter restricted to indexed fields (tenant_id, project_id) plus explicit
+    # indexed/optional filters, and enforce document-level allowed_roles & unindexed filters
+    # deterministically server-side after retrieval.
+    qdrant_filters = {}
+    post_filters = {}
+    if metadata_filters:
+        for k, v in metadata_filters.items():
+            if v in (None, ""):
+                continue
+            if k in {"source_type", "language", "file_path"}:
+                qdrant_filters[k] = v
+            else:
+                post_filters[k] = v
+
+    fetch_limit = min(max(limit * 3, limit), 50)
+
     try:
         if mode == "sparse":
             query_sparse = embedder.sparse_encoder.encode(query)
-            return qdrant.search_sparse(
+            raw_hits = qdrant.search_sparse(
                 tenant_id=tenant_id,
                 project_id=project_id_str,
                 query_sparse=query_sparse,
-                limit=limit,
-                metadata_filters=metadata_filters,
+                limit=fetch_limit,
+                metadata_filters=qdrant_filters or None,
             )
-
-        query_emb = embedder.embed_query(query)
-        if mode == "dense":
-            return qdrant.search_dense(
+        elif mode == "dense":
+            query_emb = embedder.embed_query(query)
+            raw_hits = qdrant.search_dense(
                 tenant_id=tenant_id,
                 project_id=project_id_str,
                 query_dense=query_emb.dense,
-                limit=limit,
-                metadata_filters=metadata_filters,
+                limit=fetch_limit,
+                metadata_filters=qdrant_filters or None,
             )
-
-        return qdrant.search_hybrid(
-            tenant_id=tenant_id,
-            project_id=project_id_str,
-            query_dense=query_emb.dense,
-            query_sparse=query_emb.sparse,
-            limit=limit,
-            metadata_filters=metadata_filters,
-        )
+        else:
+            query_emb = embedder.embed_query(query)
+            raw_hits = qdrant.search_hybrid(
+                tenant_id=tenant_id,
+                project_id=project_id_str,
+                query_dense=query_emb.dense,
+                query_sparse=query_emb.sparse,
+                limit=fetch_limit,
+                metadata_filters=qdrant_filters or None,
+            )
     except Exception as exc:
         raise _map_vector_error(exc) from exc
+
+    authorized_hits: list[dict] = []
+    for hit in raw_hits:
+        payload = hit.get("payload") or {}
+        allowed_roles = payload.get("allowed_roles")
+        if isinstance(allowed_roles, list) and allowed_roles and user_role not in allowed_roles:
+            continue
+        if any(str(payload.get(k, "")) != str(v) for k, v in post_filters.items()):
+            continue
+        authorized_hits.append(hit)
+        if len(authorized_hits) >= limit:
+            break
+
+    return authorized_hits

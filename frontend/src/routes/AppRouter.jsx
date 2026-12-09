@@ -7,6 +7,7 @@ import { ForgotPasswordPage } from '../pages/ForgotPasswordPage';
 import { LoginPage } from '../pages/LoginPage';
 import { OrganizationsPage } from '../pages/OrganizationsPage';
 import { ProfilePage } from '../pages/ProfilePage';
+import { ProjectChatPage } from '../pages/ProjectChatPage';
 import { ProjectDetailPage } from '../pages/ProjectDetailPage';
 import { ProjectsPage } from '../pages/ProjectsPage';
 import { RegisterPage } from '../pages/RegisterPage';
@@ -28,6 +29,7 @@ export function AppRouter() {
         <Route path="/organizations" element={<OrganizationsPage />} />
         <Route path="/projects" element={<ProjectsPage />} />
         <Route path="/projects/:projectId" element={<ProjectDetailPage />} />
+        <Route path="/projects/:projectId/chat" element={<ProjectChatPage />} />
         <Route
           path="/projects/:projectId/repositories"
           element={<ConnectRepositoryPage />}

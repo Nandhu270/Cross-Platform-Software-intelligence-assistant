@@ -54,3 +54,8 @@ All configuration is driven by environment variables. Never commit `.env` files 
 | `EMBEDDING_MODEL` | Embedding model identifier (`@cf/baai/bge-m3`) | Yes |
 | `EMBEDDING_API_KEY` | Cloudflare Workers AI API token | Yes |
 | `CLOUDFLARE_ACCOUNT_ID` | Cloudflare account identifier | Yes |
+| `CHUNKING_TARGET_TOKENS` | Target token budget per chunk | No (defaults `350`) |
+| `CHUNKING_MAX_TOKENS` | Maximum token budget per chunk | No (defaults `512`) |
+| `CHUNKING_MIN_GROUP_TOKENS` | Threshold below which small declarations group | No (defaults `80`) |
+| `CHUNKING_OVERLAP_TOKENS` | Line-level token overlap when splitting oversized blocks | No (defaults `40`) |
+| `CHUNKING_VERSION` | Chunking schema/logic version tag | No (defaults `1.0.0`) |

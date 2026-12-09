@@ -36,6 +36,13 @@ class BaseParser(ABC):
 
 
 class BaseDocumentParser(BaseParser, ABC):
-    """Dedicated interface for non-code parsers (Markdown, PDF, OpenAPI, etc.)."""
+    """Dedicated interface for non-code parsers (Markdown, HTML, PDF, OpenAPI, records)."""
 
-    supported_document_types: tuple[str, ...] = ("documentation", "api_spec")
+    supported_document_types: tuple[str, ...] = (
+        "documentation",
+        "api_spec",
+        "config",
+        "jira_issue",
+        "pull_request",
+        "commit",
+    )
