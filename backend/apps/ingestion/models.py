@@ -90,6 +90,10 @@ class Repository(models.Model):
     repository_identifier = models.CharField(max_length=255, db_index=True)
     default_branch = models.CharField(max_length=150, blank=True, default="")
     latest_commit_sha = models.CharField(max_length=64, blank=True, default="")
+    latest_commit_date = models.DateTimeField(null=True, blank=True)
+    latest_commit_author = models.CharField(max_length=255, blank=True, default="")
+    latest_commit_message = models.TextField(blank=True, default="")
+    github_metadata = models.JSONField(default=dict, blank=True)
     is_private = models.BooleanField(default=False)
     connection_status = models.CharField(
         max_length=32,
@@ -97,6 +101,7 @@ class Repository(models.Model):
         default=ConnectionStatus.PENDING,
     )
     last_error = models.TextField(blank=True, default="")
+    sync_progress = models.JSONField(default=dict, blank=True)
     ignored_files_count = models.PositiveIntegerField(default=0)
     last_synced_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)

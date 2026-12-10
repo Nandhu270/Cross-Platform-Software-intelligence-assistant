@@ -4,6 +4,20 @@ import { clearAccessToken, registerUnauthorizedHandler } from '../api/httpClient
 
 export const AuthContext = createContext(null);
 
+let inFlightSessionBootstrap = null;
+
+function runSharedSessionBootstrap() {
+  if (!inFlightSessionBootstrap) {
+    inFlightSessionBootstrap = (async () => {
+      await authApi.fetchCsrf();
+      return await authApi.refresh();
+    })().finally(() => {
+      inFlightSessionBootstrap = null;
+    });
+  }
+  return inFlightSessionBootstrap;
+}
+
 export function AuthProvider({ children, skipBootstrap = false }) {
   const [user, setUser] = useState(null);
   const [isInitializing, setIsInitializing] = useState(!skipBootstrap);
@@ -27,8 +41,7 @@ export function AuthProvider({ children, skipBootstrap = false }) {
 
     async function bootstrapSession() {
       try {
-        await authApi.fetchCsrf();
-        const data = await authApi.refresh();
+        const data = await runSharedSessionBootstrap();
         if (!cancelled) {
           setUser(data.user || null);
         }

@@ -6,6 +6,9 @@ from django.db.models import Count
 from rest_framework import status
 
 from apps.assistant.models import ChatMessage, Conversation, EvidenceStatus, MessageRole
+from apps.assistant.services.github_ondemand_service import lookup_and_cache_github_evidence
+from apps.ingestion.models import Repository
+from apps.knowledge_base.services import hybrid_search_service
 from apps.knowledge_base.services.embedding_service import EmbeddingService
 from apps.knowledge_base.services.qdrant_service import QdrantService
 from apps.knowledge_graph.services.graph_retrieval_service import hybrid_search_with_graph
@@ -190,6 +193,82 @@ def delete_conversation(*, user, project_id, conversation_id) -> None:
         )
 
 
+def _build_repository_context_text(project) -> str:
+    """Format verified GitHub repository & branch head metadata for grounded RAG prompts."""
+    repos = list(
+        Repository.objects.filter(project=project).order_by("-last_synced_at", "-updated_at")
+    )
+    if not repos:
+        return ""
+
+    blocks: list[str] = []
+    for repo in repos[:10]:
+        meta = repo.github_metadata or {}
+        lines = [
+            f"- Repository: {repo.repository_identifier} ({repo.repository_url})",
+            f"  Default branch: {repo.default_branch or 'unknown'} | Status: {repo.connection_status}",
+            f"  Latest commit SHA on {repo.default_branch or 'default'}: {repo.latest_commit_sha or 'unknown'}",
+        ]
+        if repo.latest_commit_date:
+            lines.append(f"  Latest commit date (UTC): {repo.latest_commit_date.isoformat()}")
+        elif meta.get("latest_commit_date_iso"):
+            lines.append(f"  Latest commit date (UTC): {meta['latest_commit_date_iso']}")
+        if repo.latest_commit_author:
+            lines.append(f"  Latest commit author: {repo.latest_commit_author}")
+        if repo.latest_commit_message:
+            first_msg = repo.latest_commit_message.splitlines()[0][:200]
+            lines.append(f"  Latest commit message: {first_msg}")
+        if repo.last_synced_at:
+            lines.append(f"  Last synced at (UTC): {repo.last_synced_at.isoformat()}")
+        if meta.get("description"):
+            lines.append(f"  Description: {meta['description'][:300]}")
+        stat_parts = []
+        if meta.get("primary_language"):
+            stat_parts.append(f"language={meta['primary_language']}")
+        if "stargazers_count" in meta:
+            stat_parts.append(f"stars={meta['stargazers_count']}")
+        if "forks_count" in meta:
+            stat_parts.append(f"forks={meta['forks_count']}")
+        if "open_issues_count" in meta:
+            stat_parts.append(f"open_issues={meta['open_issues_count']}")
+        if meta.get("license_name"):
+            stat_parts.append(f"license={meta['license_name']}")
+        if stat_parts:
+            lines.append(f"  GitHub stats: {', '.join(stat_parts)}")
+        recent_commits = meta.get("recent_commits") or []
+        if recent_commits:
+            commit_summaries = [
+                f"{c.get('short_sha', '')} ({c.get('date', 'no-date')}, {c.get('author', '')}): {c.get('message', '')}"
+                for c in recent_commits[:5]
+            ]
+            lines.append(f"  Recent commits: {' ; '.join(commit_summaries)}")
+        languages = meta.get("languages") or []
+        if languages:
+            lang_str = ", ".join(f"{l.get('language')} ({l.get('percentage')}%)" for l in languages[:8])
+            lines.append(f"  Languages breakdown: {lang_str}")
+        contributors = meta.get("contributors") or []
+        if contributors:
+            contrib_str = ", ".join(f"{c.get('login')} ({c.get('contributions')})" for c in contributors[:8])
+            lines.append(f"  Top contributors: {contrib_str}")
+        workflow_runs = meta.get("workflow_runs") or []
+        if workflow_runs:
+            run_str = " ; ".join(
+                f"{r.get('name')} [{r.get('head_branch')}]: {r.get('conclusion') or r.get('status')} ({r.get('updated_at', '')})"
+                for r in workflow_runs[:3]
+            )
+            lines.append(f"  Recent GitHub Actions CI: {run_str}")
+        releases = meta.get("releases") or []
+        if releases:
+            rel_summaries = [
+                f"{r.get('tag_name', '')} ({r.get('published_at', '')})"
+                for r in releases[:3]
+            ]
+            lines.append(f"  Latest releases: {', '.join(rel_summaries)}")
+        blocks.append("\n".join(lines))
+
+    return "\n".join(blocks)
+
+
 def process_project_query(
     *,
     user,
@@ -237,6 +316,19 @@ def process_project_query(
     if not metadata_filters:
         raw_results.extend(hybrid_result["graph_neighbor_chunks"])
 
+    resolved_embedder = embedding_service or hybrid_search_service.get_embedding_service()
+    resolved_qdrant = qdrant_service or hybrid_search_service.get_qdrant_service()
+    on_demand_hits, on_demand_notes = lookup_and_cache_github_evidence(
+        user=user,
+        project=project,
+        question=normalized_question,
+        existing_vector_hits=raw_results,
+        embedding_service=resolved_embedder,
+        qdrant_service=resolved_qdrant,
+    )
+    if on_demand_hits:
+        raw_results.extend(on_demand_hits)
+
     deduped_chunks = deduplicate_retrieved_chunks(
         raw_results,
         min_score=min_score,
@@ -245,6 +337,12 @@ def process_project_query(
     grounded = construct_grounded_context(deduped_chunks)
     graph_context = hybrid_result["graph_context"]
     graph_context_text = format_graph_context_text(graph_context)
+    repository_context_text = _build_repository_context_text(project)
+    if on_demand_notes:
+        notes_block = "\n".join(f"- {note}" for note in on_demand_notes)
+        repository_context_text = (
+            f"{repository_context_text}\n\nOn-Demand GitHub Lookup Notes:\n{notes_block}".strip()
+        )
 
     history_turns: list[dict] = []
     if conversation is not None:
@@ -264,6 +362,7 @@ def process_project_query(
         project_name=project.name,
         history=history_turns,
         graph_context_text=graph_context_text,
+        repository_context_text=repository_context_text,
     )
 
     try:

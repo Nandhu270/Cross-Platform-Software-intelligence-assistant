@@ -31,6 +31,7 @@ def build_rag_messages(
     project_name: str = "",
     history: list[dict] | None = None,
     graph_context_text: str = "",
+    repository_context_text: str = "",
 ) -> list[LLMMessage]:
     """Assemble LLM messages with system instructions, bounded history, and grounded context."""
     messages = [LLMMessage(role="system", content=build_system_prompt(project_name=project_name))]
@@ -42,18 +43,24 @@ def build_rag_messages(
             if role in {"user", "assistant"} and content:
                 messages.append(LLMMessage(role=role, content=content))
 
+    repo_section = (
+        f"\n\nConnected Repositories Metadata (Verified from GitHub Sync):\n{repository_context_text}"
+        if repository_context_text
+        else ""
+    )
     graph_section = (
         f"\n\nKnowledge Graph Context:\n{graph_context_text}"
         if graph_context_text
         else ""
     )
     user_prompt = (
-        f"Question:\n{question.strip()}\n\n"
+        f"Question:\n{question.strip()}"
+        f"{repo_section}\n\n"
         f"Retrieved Project Evidence:\n{context_text}"
         f"{graph_section}\n\n"
         "Instructions:\n"
-        "- Base your answer strictly on the Retrieved Project Evidence above.\n"
-        "- Reference exact evidence tags like [C1], [C2] whenever citing code or behavior.\n"
+        "- Base your answer strictly on the Connected Repositories Metadata and Retrieved Project Evidence above.\n"
+        "- Reference exact evidence tags like [C1], [C2] whenever citing code or records.\n"
         "- Clearly separate directly observed facts and [VERIFIED] graph edges from any labeled Inference or [INFERRED] graph hypothesis.\n"
         "- NEVER present [INFERRED] relationships as verified facts.\n"
         "- If the evidence does not contain enough information to answer, say so explicitly and list what could not be verified."

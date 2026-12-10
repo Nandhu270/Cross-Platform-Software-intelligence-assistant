@@ -25,15 +25,20 @@ class AuthTokens:
     user: User
     access_token: str
     refresh_token: str
+    session_expires_at: int | None = None
 
 
 def issue_tokens_for_user(user: User) -> AuthTokens:
-    """Generate a fresh access/refresh token pair for an active user."""
+    """Generate a fresh access/refresh token pair with an absolute 7-day session deadline."""
     refresh = RefreshToken.for_user(user)
+    lifetime_seconds = int(settings.SIMPLE_JWT["REFRESH_TOKEN_LIFETIME"].total_seconds())
+    session_expires_at = int(timezone.now().timestamp()) + max(1, lifetime_seconds)
+    refresh["session_expires_at"] = session_expires_at
     return AuthTokens(
         user=user,
         access_token=str(refresh.access_token),
         refresh_token=str(refresh),
+        session_expires_at=session_expires_at,
     )
 
 
@@ -109,11 +114,33 @@ def authenticate_user(*, email: str, password: str, request=None) -> AuthTokens:
 
 
 def rotate_refresh_token(raw_refresh_token: str | None) -> AuthTokens:
-    """Validate, rotate, and blacklist an existing refresh token."""
+    """Validate, rotate, and blacklist an existing refresh token while enforcing max session lifetime."""
     if not raw_refresh_token:
         raise ServiceError(
             message="Refresh token is missing.",
             code="refresh_token_missing",
+            status_code=status.HTTP_401_UNAUTHORIZED,
+        )
+
+    now_ts = int(timezone.now().timestamp())
+    try:
+        incoming = RefreshToken(raw_refresh_token)
+    except TokenError as exc:
+        raise ServiceError(
+            message="Refresh token is invalid or expired.",
+            code="invalid_refresh_token",
+            status_code=status.HTTP_401_UNAUTHORIZED,
+        ) from exc
+
+    session_expires_at = incoming.get("session_expires_at")
+    if session_expires_at is not None and now_ts >= int(session_expires_at):
+        try:
+            incoming.blacklist()
+        except Exception:
+            pass
+        raise ServiceError(
+            message="Session expired after maximum lifetime. Please sign in again.",
+            code="session_expired",
             status_code=status.HTTP_401_UNAUTHORIZED,
         )
 
@@ -138,6 +165,7 @@ def rotate_refresh_token(raw_refresh_token: str | None) -> AuthTokens:
     new_access = validated["access"]
 
     token_obj = RefreshToken(new_refresh)
+    preserved_exp = token_obj.get("session_expires_at") or session_expires_at
     user_id = token_obj.get(settings.SIMPLE_JWT["USER_ID_CLAIM"])
     try:
         user = User.objects.get(pk=user_id, is_active=True)
@@ -152,6 +180,7 @@ def rotate_refresh_token(raw_refresh_token: str | None) -> AuthTokens:
         user=user,
         access_token=new_access,
         refresh_token=new_refresh,
+        session_expires_at=int(preserved_exp) if preserved_exp is not None else None,
     )
 
 

@@ -17,12 +17,12 @@ def _safe_json_dict(content: str) -> tuple[dict | None, str | None]:
 
 
 class JiraIssueParser(BaseDocumentParser):
-    """Parse Jira issue JSON payloads preserving key, status, comments, URL, and permissions."""
+    """Parse Jira or GitHub issue JSON payloads preserving key, status, comments, URL, and permissions."""
 
     name = "jira_issue_parser"
     version = "1.0.0"
-    supported_languages = ("json", "jira")
-    supported_document_types = ("jira_issue",)
+    supported_languages = ("json", "jira", "github_issue")
+    supported_document_types = ("jira_issue", "github_issue")
 
     def parse(
         self,
@@ -255,6 +255,7 @@ class PullRequestParser(BaseDocumentParser):
                 "created_at": created_at,
                 "updated_at": updated_at,
                 "merged_at": merged_at,
+                "timestamp": merged_at or updated_at or created_at,
                 "permissions": permissions,
                 "headings": [f"PR #{pr_number}: {title}"],
             }

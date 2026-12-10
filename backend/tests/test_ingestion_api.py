@@ -421,6 +421,402 @@ def test_incremental_resync_handles_unchanged_modified_and_deleted_files(
     )
 
 
+@pytest.mark.django_db
+def test_single_request_tarball_ingestion_and_unchanged_commit_short_circuit(
+    monkeypatch, settings, tmp_path, setup_org_project
+):
+    import io
+    import tarfile
+
+    settings.LOCAL_STORAGE_ROOT = tmp_path
+    settings.INGESTION_USE_TARBALL = True
+    settings.INGESTION_STORE_RAW_FILES = False
+
+    def build_tar_bytes(entries: dict[str, bytes]) -> bytes:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            for name, raw in entries.items():
+                info = tarfile.TarInfo(name=f"acme-fast-{ 'commit1' }/{name}")
+                info.size = len(raw)
+                tf.addfile(info, io.BytesIO(raw))
+        return buf.getvalue()
+
+    tar_payload = build_tar_bytes(
+        {
+            ".git/HEAD": b"ref: refs/heads/main\n",
+            "src/fast.py": b"def hello():\n    return 'fast'\n",
+            "assets/icon.png": b"\x89PNG\x00",
+        }
+    )
+    requests_seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        requests_seen.append(path)
+        if path == "/repos/acme/fast":
+            return httpx.Response(
+                200,
+                json={
+                    "full_name": "acme/fast",
+                    "html_url": "https://github.com/acme/fast",
+                    "default_branch": "main",
+                    "private": False,
+                },
+            )
+        if path == "/repos/acme/fast/branches/main":
+            return httpx.Response(200, json={"commit": {"sha": "tar-sha-1"}})
+        if path == "/repos/acme/fast/tarball/tar-sha-1":
+            return httpx.Response(200, content=tar_payload)
+        if "/git/" in path:
+            raise AssertionError(f"Unexpected fallback tree/blob call: {path}")
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    def _factory(access_token: str | None) -> GitHubClient:
+        return GitHubClient(
+            access_token=access_token,
+            http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        )
+
+    monkeypatch.setattr(
+        "apps.ingestion.services.ingestion_service._default_github_client",
+        _factory,
+    )
+
+    _, client, _, project_id = setup_org_project("tar@example.com")
+    resp = client.post(
+        f"/api/projects/{project_id}/repositories/",
+        {"repository_url": "https://github.com/acme/fast"},
+        format="json",
+    )
+    assert resp.status_code == 201
+    repo_data = resp.json()["repository"]
+    assert repo_data["connection_status"] == ConnectionStatus.SYNCED
+    assert repo_data["stored_files"] == 1
+    assert repo_data["skipped_files"] == 1
+    assert repo_data["ignored_files_count"] == 1
+    assert "/repos/acme/fast/tarball/tar-sha-1" in requests_seen
+    assert list(tmp_path.rglob("*")) == []
+
+    # Second sync with same commit SHA short-circuits without hitting /tarball/ again.
+    requests_seen.clear()
+    resync = client.post(f"/api/repositories/{repo_data['id']}/sync/")
+    assert resync.status_code == 200
+    assert "/repos/acme/fast/tarball/tar-sha-1" not in requests_seen
+
+
+@pytest.mark.django_db
+def test_background_connect_and_sync_endpoints_return_202(
+    monkeypatch, setup_org_project
+):
+    from unittest.mock import MagicMock
+
+    mock_thread = MagicMock()
+    monkeypatch.setattr("apps.ingestion.services.ingestion_service.threading.Thread", mock_thread)
+
+    _, client, _, project_id = setup_org_project("bg@example.com")
+    resp = client.post(
+        f"/api/projects/{project_id}/repositories/",
+        {"repository_url": "https://github.com/acme/async-repo", "background": True},
+        format="json",
+    )
+    assert resp.status_code == 202
+    body = resp.json()
+    assert body["background"] is True
+    repo_id = body["repository"]["id"]
+    assert body["repository"]["connection_status"] == ConnectionStatus.SYNCING
+    assert body["repository"]["sync_progress"]["stage"] == "queued"
+    assert mock_thread.called
+
+    # Clear in-memory job slot so manual retry sync can test 202 recovery as well.
+    from apps.ingestion.services.ingestion_service import unregister_repository_job
+
+    unregister_repository_job(repo_id)
+    resync_resp = client.post(
+        f"/api/repositories/{repo_id}/sync/",
+        {"background": True},
+        format="json",
+    )
+    assert resync_resp.status_code == 202
+    assert resync_resp.json()["background"] is True
+    unregister_repository_job(repo_id)
+
+
+@pytest.mark.django_db
+def test_full_github_context_ingestion_metadata_commits_prs_issues_branches_releases(
+    monkeypatch, settings, tmp_path, setup_org_project
+):
+    settings.LOCAL_STORAGE_ROOT = tmp_path
+    settings.INGESTION_USE_TARBALL = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/repos/acme/rich":
+            return httpx.Response(
+                200,
+                json={
+                    "full_name": "acme/rich",
+                    "html_url": "https://github.com/acme/rich",
+                    "default_branch": "master",
+                    "private": False,
+                    "description": "Rich GitHub test repo",
+                    "language": "Python",
+                    "topics": ["rag", "ai"],
+                    "stargazers_count": 42,
+                    "forks_count": 7,
+                    "open_issues_count": 3,
+                    "license": {"spdx_id": "MIT", "name": "MIT License"},
+                    "pushed_at": "2026-12-09T18:30:00Z",
+                },
+            )
+        if path == "/repos/acme/rich/branches/master":
+            return httpx.Response(
+                200,
+                json={
+                    "name": "master",
+                    "commit": {
+                        "sha": "4b9d9476661b9999999999999999999999999999",
+                        "html_url": "https://github.com/acme/rich/commit/4b9d9476661b",
+                        "commit": {
+                            "message": "feat: add commit timestamp capture",
+                            "author": {"name": "Alice Dev", "date": "2026-12-09T18:25:00Z"},
+                            "committer": {"name": "Alice Dev", "date": "2026-12-09T18:30:00Z"},
+                        },
+                    },
+                },
+            )
+        if path == "/repos/acme/rich/git/trees/4b9d9476661b9999999999999999999999999999":
+            return httpx.Response(
+                200,
+                json={
+                    "truncated": False,
+                    "tree": [{"type": "blob", "path": "main.py", "sha": "b1", "size": 12}],
+                },
+            )
+        if path == "/repos/acme/rich/git/blobs/b1":
+            return httpx.Response(
+                200,
+                json={"encoding": "base64", "content": base64.b64encode(b"x = 1\n").decode("ascii")},
+            )
+        if path == "/repos/acme/rich/branches":
+            return httpx.Response(
+                200,
+                json=[{"name": "master", "commit": {"sha": "4b9d9476661b"}, "protected": True}],
+            )
+        if path == "/repos/acme/rich/commits":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "sha": "4b9d9476661b9999999999999999999999999999",
+                        "html_url": "https://github.com/acme/rich/commit/4b9d9476661b",
+                        "commit": {
+                            "message": "feat: add commit timestamp capture",
+                            "author": {"name": "Alice Dev", "date": "2026-12-09T18:25:00Z"},
+                            "committer": {"name": "Alice Dev", "date": "2026-12-09T18:30:00Z"},
+                        },
+                    }
+                ],
+            )
+        if path == "/repos/acme/rich/pulls":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 901,
+                        "number": 12,
+                        "title": "Improve ingestion",
+                        "body": "Uses single tarball stream",
+                        "state": "closed",
+                        "merged_at": "2026-12-09T17:00:00Z",
+                        "updated_at": "2026-12-09T17:00:00Z",
+                        "user": {"login": "alice"},
+                        "base": {"ref": "master"},
+                        "head": {"ref": "feat/tarball"},
+                        "html_url": "https://github.com/acme/rich/pull/12",
+                    }
+                ],
+            )
+        if path == "/repos/acme/rich/issues":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 501,
+                        "number": 12,
+                        "title": "Improve ingestion PR shadow item",
+                        "pull_request": {"url": "https://api.github.com/repos/acme/rich/pulls/12"},
+                    },
+                    {
+                        "id": 502,
+                        "number": 15,
+                        "title": "Bug: missing commit timestamps",
+                        "body": "Please store commit dates from GitHub API",
+                        "state": "open",
+                        "labels": [{"name": "bug"}],
+                        "user": {"login": "bob"},
+                        "created_at": "2026-12-08T10:00:00Z",
+                        "updated_at": "2026-12-09T12:00:00Z",
+                        "html_url": "https://github.com/acme/rich/issues/15",
+                    },
+                ],
+            )
+        if path == "/repos/acme/rich/releases":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 1,
+                        "tag_name": "v1.2.0",
+                        "name": "Release 1.2.0",
+                        "published_at": "2026-12-01T00:00:00Z",
+                        "html_url": "https://github.com/acme/rich/releases/tag/v1.2.0",
+                    }
+                ],
+            )
+        if path == "/repos/acme/rich/commits/4b9d9476661b9999999999999999999999999999":
+            return httpx.Response(
+                200,
+                json={
+                    "sha": "4b9d9476661b9999999999999999999999999999",
+                    "files": [
+                        {
+                            "filename": "main.py",
+                            "status": "modified",
+                            "additions": 3,
+                            "deletions": 1,
+                            "patch": "@@ -1 +1 @@\n-x = 0\n+x = 1",
+                        }
+                    ],
+                },
+            )
+        if path == "/repos/acme/rich/pulls/12/files":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "filename": "auth.py",
+                        "status": "modified",
+                        "additions": 5,
+                        "deletions": 2,
+                        "patch": "@@ -1,2 +1,5 @@\n+def verify(): return True",
+                    }
+                ],
+            )
+        if path == "/repos/acme/rich/pulls/12/comments":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 77,
+                        "user": {"login": "reviewer1"},
+                        "body": "Looks great and handles empty tokens cleanly.",
+                        "path": "auth.py",
+                        "created_at": "2026-12-09T16:40:00Z",
+                    }
+                ],
+            )
+        if path == "/repos/acme/rich/issues/15/comments":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 88,
+                        "user": {"login": "alice"},
+                        "body": "Confirmed reproducing on master branch.",
+                        "created_at": "2026-12-09T11:00:00Z",
+                    }
+                ],
+            )
+        if path == "/repos/acme/rich/languages":
+            return httpx.Response(200, json={"Python": 8500, "JavaScript": 1500})
+        if path == "/repos/acme/rich/contributors":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "login": "alice",
+                        "contributions": 140,
+                        "html_url": "https://github.com/alice",
+                    }
+                ],
+            )
+        if path == "/repos/acme/rich/actions/runs":
+            return httpx.Response(
+                200,
+                json={
+                    "workflow_runs": [
+                        {
+                            "id": 301,
+                            "name": "CI Tests",
+                            "display_title": "Run pytest & vitest",
+                            "status": "completed",
+                            "conclusion": "success",
+                            "head_branch": "master",
+                            "head_sha": "4b9d9476661b",
+                            "updated_at": "2026-12-09T18:32:00Z",
+                            "html_url": "https://github.com/acme/rich/actions/runs/301",
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    monkeypatch.setattr(
+        "apps.ingestion.services.ingestion_service._default_github_client",
+        lambda token: GitHubClient(
+            access_token=token,
+            http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+        ),
+    )
+
+    _, client, _, project_id = setup_org_project("richgh@example.com")
+    resp = client.post(
+        f"/api/projects/{project_id}/repositories/",
+        {"repository_url": "https://github.com/acme/rich"},
+        format="json",
+    )
+    assert resp.status_code == 201
+    repo = resp.json()["repository"]
+    assert repo["latest_commit_author"] == "Alice Dev"
+    assert repo["latest_commit_message"] == "feat: add commit timestamp capture"
+    assert repo["latest_commit_date"].startswith("2026-12-09T18:30:00")
+    assert repo["github_metadata"]["stargazers_count"] == 42
+    assert repo["github_metadata"]["license_name"] == "MIT"
+    assert len(repo["github_metadata"]["recent_commits"]) == 1
+    assert len(repo["github_metadata"]["recent_pull_requests"]) == 1
+    assert len(repo["github_metadata"]["recent_issues"]) == 1  # PR item filtered out
+    assert repo["github_metadata"]["recent_issues"][0]["number"] == 15
+
+    from apps.knowledge_base.models import DocumentChunk, ExternalSourceDocument, ExternalSourceType
+
+    assert ExternalSourceDocument.objects.filter(
+        repository_id=repo["id"], source_type=ExternalSourceType.COMMIT
+    ).count() == 1
+    assert ExternalSourceDocument.objects.filter(
+        repository_id=repo["id"], source_type=ExternalSourceType.PULL_REQUEST
+    ).count() == 1
+    assert ExternalSourceDocument.objects.filter(
+        repository_id=repo["id"], source_type=ExternalSourceType.GITHUB_ISSUE
+    ).count() == 1
+    assert DocumentChunk.objects.filter(
+        repository_id=repo["id"], external_source__isnull=False
+    ).count() >= 3
+
+    # Verify detailed commit diff, PR diff + review comment, issue comment, & repo insights were chunked!
+    assert repo["github_metadata"]["languages"][0]["language"] == "Python"
+    assert repo["github_metadata"]["languages"][0]["percentage"] == 85.0
+    assert repo["github_metadata"]["contributors"][0]["login"] == "alice"
+    assert repo["github_metadata"]["workflow_runs"][0]["conclusion"] == "success"
+    all_ext_text = "\n".join(
+        DocumentChunk.objects.filter(
+            repository_id=repo["id"], external_source__isnull=False
+        ).values_list("content", flat=True)
+    )
+    assert "Looks great and handles empty tokens cleanly." in all_ext_text
+    assert "def verify(): return True" in all_ext_text
+    assert "CI Tests" in all_ext_text
+
+
 @pytest.mark.skipif(
     os.getenv("RUN_LIVE_GITHUB_TESTS") != "1",
     reason="Set RUN_LIVE_GITHUB_TESTS=1 to run live GitHub API integration test.",

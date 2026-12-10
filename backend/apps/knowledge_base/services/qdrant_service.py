@@ -494,6 +494,31 @@ class QdrantService:
         except Exception as exc:
             raise self._handle_exception(exc, "delete_by_filter") from exc
 
+    def delete_payload_keys(
+        self,
+        *,
+        tenant_id: str,
+        project_id: str,
+        keys: list[str],
+    ) -> None:
+        """Remove heavy payload keys (such as duplicate 'content') from existing project points."""
+        if not keys:
+            return
+        tenant_filter = self.build_tenant_filter(
+            tenant_id=tenant_id, project_id=project_id
+        )
+        try:
+            client = self._get_client()
+            if hasattr(client, "delete_payload"):
+                client.delete_payload(
+                    collection_name=self.collection_name,
+                    keys=list(keys),
+                    points=tenant_filter,
+                    wait=True,
+                )
+        except Exception as exc:
+            raise self._handle_exception(exc, "delete_payload_keys") from exc
+
     def search_dense(
         self,
         *,

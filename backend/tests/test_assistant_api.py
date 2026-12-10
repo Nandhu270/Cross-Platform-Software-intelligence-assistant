@@ -322,3 +322,159 @@ def test_project_chat_does_not_fabricate_answers_on_groq_failures(
     assert resp.status_code == expected_http, resp.content
     assert resp.json()["error"]["code"] == expected_code
     assert ChatMessage.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_project_chat_prompt_includes_repository_commit_date_and_metadata(rag_env):
+    from django.utils.dateparse import parse_datetime
+
+    user = User.objects.create_user(email="commitmeta@example.com", password="Password123!")
+    org = Organization.objects.create(name="Meta Org", slug="meta-org", owner=user)
+    Membership.objects.create(organization=org, user=user, role=OrganizationRole.OWNER)
+    project = Project.objects.create(organization=org, name="Meta Project", created_by=user)
+    Repository.objects.create(
+        project=project,
+        provider=RepositoryProvider.GITHUB,
+        repository_url="https://github.com/acme/meta",
+        repository_identifier="acme/meta",
+        default_branch="master",
+        latest_commit_sha="4b9d9476661b0000111122223333444455556666",
+        latest_commit_date=parse_datetime("2026-12-09T18:30:00Z"),
+        latest_commit_author="Alice Dev",
+        latest_commit_message="feat: add commit timestamp capture",
+        github_metadata={
+            "stargazers_count": 42,
+            "forks_count": 7,
+            "open_issues_count": 3,
+            "primary_language": "Java",
+        },
+    )
+    rag_env["state"]["groq_body"] = (
+        "The latest commit on `master` is `4b9d9476661b` from `2026-12-09T18:30:00+00:00` by Alice Dev."
+    )
+
+    client = APIClient()
+    client.force_authenticate(user=user)
+    resp = client.post(
+        f"/api/assistant/projects/{project.id}/chat/",
+        {"question": "What is the last commit date in the master branch?"},
+        format="json",
+    )
+    assert resp.status_code == 201
+    prompt_user_content = rag_env["state"]["captured_requests"][0]["messages"][-1]["content"]
+    assert "Default branch: master" in prompt_user_content
+    assert "4b9d9476661b0000111122223333444455556666" in prompt_user_content
+    assert "2026-12-09T18:30:00+00:00" in prompt_user_content
+    assert "Alice Dev" in prompt_user_content
+
+
+@pytest.mark.django_db
+def test_project_chat_on_demand_github_lookup_chunks_and_caches_in_qdrant(
+    monkeypatch, settings, rag_env
+):
+    from apps.knowledge_base.models import (
+        CacheTier,
+        DocumentChunk,
+        ExternalSourceDocument,
+        IndexingStatus,
+        VectorIndexEntry,
+    )
+    from core.ingestion.github_client import GitHubClient
+
+    settings.GITHUB_ON_DEMAND_LOOKUP_ENABLED = True
+    settings.QDRANT_ON_DEMAND_MAX_CHUNKS = 50
+
+    user = User.objects.create_user(email="ondemand@example.com", password="Password123!")
+    org = Organization.objects.create(name="OD Org", slug="od-org", owner=user)
+    Membership.objects.create(organization=org, user=user, role=OrganizationRole.OWNER)
+    project = Project.objects.create(organization=org, name="OD Project", created_by=user)
+    Repository.objects.create(
+        project=project,
+        provider=RepositoryProvider.GITHUB,
+        repository_url="https://github.com/acme/ondemand",
+        repository_identifier="acme/ondemand",
+        default_branch="main",
+        latest_commit_sha="1111222233334444",
+    )
+
+    pr_calls = {"count": 0}
+
+    def gh_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/repos/acme/ondemand/pulls/450":
+            pr_calls["count"] += 1
+            return httpx.Response(
+                200,
+                json={
+                    "id": 4500,
+                    "number": 450,
+                    "title": "Fix JWT clock skew tolerance",
+                    "body": "Allows 30s clock skew on verification.",
+                    "state": "closed",
+                    "merged_at": "2026-12-05T10:00:00Z",
+                    "updated_at": "2026-12-05T10:00:00Z",
+                    "user": {"login": "alice"},
+                    "base": {"ref": "main"},
+                    "head": {"ref": "fix/jwt-skew"},
+                    "html_url": "https://github.com/acme/ondemand/pull/450",
+                },
+            )
+        if path == "/repos/acme/ondemand/pulls/450/files":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "filename": "auth/jwt.py",
+                        "status": "modified",
+                        "additions": 2,
+                        "deletions": 1,
+                        "patch": "@@ -10,1 +10,2 @@\n+LEEWAY_SECONDS = 30",
+                    }
+                ],
+            )
+        if path in {
+            "/repos/acme/ondemand/pulls/450/comments",
+            "/repos/acme/ondemand/issues/450/comments",
+        }:
+            return httpx.Response(200, json=[])
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    monkeypatch.setattr(
+        "apps.assistant.services.github_ondemand_service._default_github_client",
+        lambda token: GitHubClient(
+            access_token=token,
+            http_client=httpx.Client(transport=httpx.MockTransport(gh_handler)),
+        ),
+    )
+
+    rag_env["state"]["groq_body"] = "Observed in [C1]: PR #450 added `LEEWAY_SECONDS = 30`."
+    client = APIClient()
+    client.force_authenticate(user=user)
+
+    resp1 = client.post(
+        f"/api/assistant/projects/{project.id}/chat/",
+        {"question": "What did PR #450 change in JWT verification?"},
+        format="json",
+    )
+    assert resp1.status_code == 201
+    assert pr_calls["count"] == 1
+    assert resp1.json()["assistant_message"]["evidence_status"] == EvidenceStatus.GROUNDED
+    prompt1 = rag_env["state"]["captured_requests"][0]["messages"][-1]["content"]
+    assert "LEEWAY_SECONDS = 30" in prompt1
+
+    ext = ExternalSourceDocument.objects.get(project=project, external_id="ondemand:pr-450")
+    assert DocumentChunk.objects.filter(external_source=ext).exists()
+    assert VectorIndexEntry.objects.filter(
+        external_source=ext,
+        cache_tier=CacheTier.ON_DEMAND,
+        indexing_status=IndexingStatus.INDEXED,
+    ).exists()
+
+    # Second query uses local MySQL + Qdrant cache without hitting GitHub PR endpoint again.
+    resp2 = client.post(
+        f"/api/assistant/projects/{project.id}/chat/",
+        {"question": "Summarize PR #450"},
+        format="json",
+    )
+    assert resp2.status_code == 201
+    assert pr_calls["count"] == 1

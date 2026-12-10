@@ -20,6 +20,7 @@ class ExternalSourceType(models.TextChoices):
     JSON = "json", "JSON Document"
     YAML = "yaml", "YAML Document"
     JIRA_ISSUE = "jira_issue", "Jira Issue"
+    GITHUB_ISSUE = "github_issue", "GitHub Issue"
     PULL_REQUEST = "pull_request", "Pull Request"
     COMMIT = "commit", "Git Commit"
 
@@ -148,10 +149,18 @@ class IndexingStatus(models.TextChoices):
     PENDING = "pending", "Pending"
     INDEXED = "indexed", "Indexed"
     FAILED = "failed", "Failed"
+    EVICTED = "evicted", "Evicted (MySQL Retained)"
+
+
+class CacheTier(models.TextChoices):
+    """Tier classification controlling vector eviction policy."""
+
+    CORE = "core", "Core (Pinned)"
+    ON_DEMAND = "on_demand", "On-Demand (LRU/TTL Cached)"
 
 
 class VectorIndexEntry(models.Model):
-    """Tracks indexed chunk point IDs, provenance, and status in MySQL alongside Qdrant."""
+    """Tracks indexed chunk point IDs, provenance, tier, and LRU access telemetry alongside Qdrant."""
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     project = models.ForeignKey(
@@ -191,6 +200,14 @@ class VectorIndexEntry(models.Model):
     chunk_version = models.CharField(max_length=32, default="1.0.0")
     embedding_provider = models.CharField(max_length=64, blank=True, default="")
     embedding_model = models.CharField(max_length=150, blank=True, default="")
+    cache_tier = models.CharField(
+        max_length=24,
+        choices=CacheTier.choices,
+        default=CacheTier.CORE,
+        db_index=True,
+    )
+    access_count = models.PositiveIntegerField(default=0)
+    last_accessed_at = models.DateTimeField(null=True, blank=True, db_index=True)
     indexing_status = models.CharField(
         max_length=32,
         choices=IndexingStatus.choices,
@@ -205,6 +222,12 @@ class VectorIndexEntry(models.Model):
     class Meta:
         db_table = "knowledge_base_vector_index_entry"
         ordering = ["-updated_at"]
+        indexes = [
+            models.Index(
+                fields=["project", "cache_tier", "indexing_status", "last_accessed_at"],
+                name="idx_vindex_tier_lru",
+            )
+        ]
         constraints = [
             models.UniqueConstraint(
                 fields=["project", "chunk_id"],

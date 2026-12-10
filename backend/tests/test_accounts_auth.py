@@ -340,3 +340,45 @@ def test_forgot_and_reset_password_workflow(api_client):
         format="json",
     )
     assert login_resp.status_code == 200
+
+
+@pytest.mark.django_db
+def test_session_expires_7_days_after_first_login_even_across_rotations(
+    monkeypatch, api_client
+):
+    from datetime import timedelta
+    from django.utils import timezone
+    from rest_framework_simplejwt.tokens import RefreshToken
+
+    User.objects.create_user(
+        email="session7@example.com",
+        password="StrongPassword!2026",
+        full_name="Session User",
+    )
+    t0 = timezone.now()
+    monkeypatch.setattr(timezone, "now", lambda: t0)
+
+    login_resp = api_client.post(
+        "/api/auth/login/",
+        {"email": "session7@example.com", "password": "StrongPassword!2026"},
+        format="json",
+    )
+    assert login_resp.status_code == 200
+    tok1 = login_resp.cookies[settings.JWT_REFRESH_COOKIE_NAME].value
+    initial_deadline = RefreshToken(tok1)["session_expires_at"]
+
+    # Refreshing 3 days later keeps session logged in and preserves original 7-day deadline.
+    t3 = t0 + timedelta(days=3)
+    monkeypatch.setattr(timezone, "now", lambda: t3)
+    mid_resp = api_client.post("/api/auth/refresh/")
+    assert mid_resp.status_code == 200
+    tok2 = mid_resp.cookies[settings.JWT_REFRESH_COOKIE_NAME].value
+    assert RefreshToken(tok2)["session_expires_at"] == initial_deadline
+    assert mid_resp.cookies[settings.JWT_REFRESH_COOKIE_NAME]["max-age"] <= 4 * 86400 + 5
+
+    # After 7 days + 1 second from first login, refresh must require relogin.
+    t8 = t0 + timedelta(days=7, seconds=1)
+    monkeypatch.setattr(timezone, "now", lambda: t8)
+    expired_resp = api_client.post("/api/auth/refresh/")
+    assert expired_resp.status_code == 401
+    assert expired_resp.json()["error"]["code"] == "session_expired"

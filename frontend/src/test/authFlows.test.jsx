@@ -1,3 +1,4 @@
+import { StrictMode } from 'react';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
@@ -264,5 +265,33 @@ describe('Phase 1 Frontend Authentication & Routing', () => {
       httpClient.defaults.adapter = originalHttpAdapter;
       refreshClient.defaults.adapter = originalRefreshAdapter;
     }
+  });
+
+  it('deduplicates StrictMode double-mount bootstrap so page refresh calls refresh once', async () => {
+    authApi.fetchCsrf.mockResolvedValue({ csrf_token: 'csrf-strict' });
+    authApi.refresh.mockResolvedValue({
+      user: {
+        id: '444',
+        email: 'strict@example.com',
+        full_name: 'Strict User',
+      },
+      access: 'strict-access-token',
+    });
+
+    render(
+      <StrictMode>
+        <MemoryRouter initialEntries={['/dashboard']}>
+          <AuthProvider skipBootstrap={false}>
+            <OrganizationProvider>
+              <AppRouter />
+            </OrganizationProvider>
+          </AuthProvider>
+        </MemoryRouter>
+      </StrictMode>
+    );
+
+    expect(await screen.findByText(/welcome, strict user/i)).toBeInTheDocument();
+    expect(authApi.fetchCsrf).toHaveBeenCalledTimes(1);
+    expect(authApi.refresh).toHaveBeenCalledTimes(1);
   });
 });

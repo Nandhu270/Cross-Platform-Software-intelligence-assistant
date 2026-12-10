@@ -55,10 +55,14 @@ export function RepositoryList({ repositories, canSync = false, syncingId = '', 
                 <button
                   type="button"
                   onClick={() => onSync(repo.id)}
-                  disabled={syncingId === repo.id}
+                  disabled={syncingId === repo.id || (repo.connection_status === 'syncing' && repo.is_job_active)}
                   className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1 text-xs font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-60 transition"
                 >
-                  {syncingId === repo.id ? 'Syncing...' : 'Sync'}
+                  {syncingId === repo.id || (repo.connection_status === 'syncing' && repo.is_job_active)
+                    ? 'Syncing...'
+                    : repo.connection_status === 'syncing'
+                    ? 'Retry Sync'
+                    : 'Sync'}
                 </button>
               )}
               <Link
@@ -78,10 +82,34 @@ export function RepositoryList({ repositories, canSync = false, syncingId = '', 
                 ? repo.latest_commit_sha.slice(0, 8)
                 : '—'}
             </span>
+            {repo.latest_commit_date && (
+              <span>
+                Committed: {new Date(repo.latest_commit_date).toLocaleDateString()}
+              </span>
+            )}
+            {repo.github_metadata?.primary_language && (
+              <span>Language: {repo.github_metadata.primary_language}</span>
+            )}
             <span>Stored files: {repo.stored_files ?? 0}</span>
             <span>Skipped files: {repo.skipped_files ?? 0}</span>
             <span>Ignored paths: {repo.ignored_files_count ?? 0}</span>
           </div>
+
+          {repo.connection_status === 'syncing' && (
+            <div className="rounded-lg border border-indigo-500/30 bg-indigo-950/40 px-3 py-2 text-xs text-indigo-200 flex items-center justify-between gap-2">
+              <span>
+                {repo.sync_progress?.message ||
+                  (repo.is_job_active === false
+                    ? 'Previous sync was interrupted. Click Retry Sync to continue.'
+                    : 'Synchronizing repository in background...')}
+              </span>
+              {repo.sync_progress?.chunks_total > 0 && (
+                <span className="shrink-0 font-mono text-[11px] text-indigo-300">
+                  {repo.sync_progress.chunks_indexed ?? 0}/{repo.sync_progress.chunks_total} chunks
+                </span>
+              )}
+            </div>
+          )}
 
           {repo.last_error && (
             <div className="rounded-lg border border-rose-500/30 bg-rose-950/40 px-3 py-2 text-xs text-rose-200">

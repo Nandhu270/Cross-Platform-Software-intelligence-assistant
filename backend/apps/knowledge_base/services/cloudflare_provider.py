@@ -1,7 +1,9 @@
 """Provider-independent embedding interface and Cloudflare Workers AI BGE-M3 provider."""
 
 import math
+import time
 from abc import ABC, abstractmethod
+from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 
@@ -63,9 +65,11 @@ class CloudflareBgeM3Provider(EmbeddingProvider):
         api_key: str,
         model: str = "@cf/baai/bge-m3",
         dimensions: int = 1024,
-        batch_size: int = 32,
+        batch_size: int = 100,
         max_batch_size: int = 100,
         max_input_chars: int = 32000,
+        concurrency: int = 4,
+        max_retries: int = 0,
         timeout_seconds: int = 30,
         base_url: str = "https://api.cloudflare.com/client/v4",
         http_client: httpx.Client | None = None,
@@ -78,9 +82,25 @@ class CloudflareBgeM3Provider(EmbeddingProvider):
         self.max_batch_size = max(1, max_batch_size)
         self.batch_size = min(max(1, batch_size), self.max_batch_size)
         self.max_input_chars = max(256, max_input_chars)
+        self.concurrency = max(1, int(concurrency))
+        self.max_retries = max(0, int(max_retries))
         self.timeout_seconds = timeout_seconds
         self.base_url = base_url.rstrip("/")
         self._external_client = http_client
+        self._owned_client: httpx.Client | None = None
+
+    def _get_client(self) -> httpx.Client:
+        if self._external_client is not None:
+            return self._external_client
+        if self._owned_client is None:
+            self._owned_client = httpx.Client(timeout=self.timeout_seconds)
+        return self._owned_client
+
+    def close(self) -> None:
+        """Close the pooled HTTP client if managed by this provider."""
+        if self._owned_client is not None:
+            self._owned_client.close()
+            self._owned_client = None
 
     def _validate_config(self) -> None:
         if not self.account_id:
@@ -117,28 +137,51 @@ class CloudflareBgeM3Provider(EmbeddingProvider):
                 )
             cleaned.append(item)
 
-        all_vectors: list[list[float]] = []
-        for start in range(0, len(cleaned), self.batch_size):
-            batch = cleaned[start : start + self.batch_size]
-            all_vectors.extend(self._request_batch(batch))
+        batches = [
+            cleaned[start : start + self.batch_size]
+            for start in range(0, len(cleaned), self.batch_size)
+        ]
+        if len(batches) == 1 or self.concurrency <= 1 or self._external_client is not None:
+            all_vectors: list[list[float]] = []
+            for batch in batches:
+                all_vectors.extend(self._request_batch(batch))
+            return all_vectors
+
+        max_workers = min(self.concurrency, len(batches))
+        all_vectors = []
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            for batch_vectors in executor.map(self._request_batch, batches):
+                all_vectors.extend(batch_vectors)
         return all_vectors
 
     def _request_batch(self, batch: list[str]) -> list[list[float]]:
         url = self._endpoint()
         payload = {"text": batch}
+        client = self._get_client()
 
-        try:
-            if self._external_client is not None:
-                response = self._external_client.post(
-                    url, headers=self._headers(), json=payload
-                )
-            else:
-                with httpx.Client(timeout=self.timeout_seconds) as client:
-                    response = client.post(url, headers=self._headers(), json=payload)
-        except httpx.RequestError as exc:
-            raise EmbeddingAPIError(
-                f"Failed to connect to Cloudflare Workers AI: {exc}"
-            ) from exc
+        response = None
+        for attempt in range(self.max_retries + 1):
+            try:
+                response = client.post(url, headers=self._headers(), json=payload)
+            except httpx.RequestError as exc:
+                if attempt < self.max_retries:
+                    time.sleep(min(2 ** attempt, 4))
+                    continue
+                raise EmbeddingAPIError(
+                    f"Failed to connect to Cloudflare Workers AI: {exc}"
+                ) from exc
+
+            if response.status_code in {429, 502, 503, 504} and attempt < self.max_retries:
+                retry_after = response.headers.get("Retry-After", "")
+                try:
+                    wait_sec = min(max(float(retry_after), 0.5), 10.0)
+                except (TypeError, ValueError):
+                    wait_sec = min(1.0 * (2 ** attempt), 6.0)
+                time.sleep(wait_sec)
+                continue
+            break
+
+        assert response is not None
 
         if response.status_code in {401, 403}:
             raise EmbeddingAuthError(

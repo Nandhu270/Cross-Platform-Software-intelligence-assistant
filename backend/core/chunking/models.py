@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from core.parsing.models import ParseResult, VALID_DOCUMENT_TYPES
 
 EXTENDED_DOCUMENT_TYPES = VALID_DOCUMENT_TYPES | frozenset(
-    {"jira_issue", "pull_request", "commit"}
+    {"jira_issue", "github_issue", "pull_request", "commit"}
 )
 
 

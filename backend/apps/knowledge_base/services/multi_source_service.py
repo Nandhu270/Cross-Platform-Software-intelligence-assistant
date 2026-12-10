@@ -10,9 +10,11 @@ from rest_framework import status
 
 from apps.ingestion.models import Repository
 from apps.knowledge_base.models import (
+    CacheTier,
     DocumentChunk,
     ExternalSourceDocument,
     ExternalSourceType,
+    IndexingStatus,
     VectorIndexEntry,
 )
 from apps.knowledge_base.services.chunking_service import get_chunking_config
@@ -46,6 +48,7 @@ _SOURCE_TYPE_SPEC = {
     ExternalSourceType.JSON: {"language": "json", "document_type": "config", "ext": ".json"},
     ExternalSourceType.YAML: {"language": "yaml", "document_type": "config", "ext": ".yaml"},
     ExternalSourceType.JIRA_ISSUE: {"language": "jira", "document_type": "jira_issue", "ext": ".json"},
+    ExternalSourceType.GITHUB_ISSUE: {"language": "json", "document_type": "github_issue", "ext": ".json"},
     ExternalSourceType.PULL_REQUEST: {"language": "pull_request", "document_type": "pull_request", "ext": ".json"},
     ExternalSourceType.COMMIT: {"language": "commit", "document_type": "commit", "ext": ".json"},
 }
@@ -120,6 +123,8 @@ def ingest_external_source(
     permissions: dict | None = None,
     repository_id=None,
     auto_index: bool = False,
+    cache_tier: str = CacheTier.CORE,
+    extra_metadata: dict | None = None,
     storage: StorageBackend | None = None,
     embedding_service: EmbeddingService | None = None,
     qdrant_service: QdrantService | None = None,
@@ -185,13 +190,36 @@ def ingest_external_source(
         and existing_same_key.permissions == normalized_perms
     ):
         chunks = list(DocumentChunk.objects.filter(external_source=existing_same_key))
+        indexed_count = 0
+        skipped_count = len(chunks)
+        if auto_index and chunks:
+            has_unindexed = (
+                VectorIndexEntry.objects.filter(
+                    project=project,
+                    external_source=existing_same_key,
+                    indexing_status=IndexingStatus.INDEXED,
+                ).count()
+                < len(chunks)
+            )
+            if has_unindexed:
+                indexed_count, skipped_count = index_chunk_collection(
+                    project=project,
+                    chunks=chunks,
+                    repository=repository,
+                    external_source=existing_same_key,
+                    default_source_type=source_type,
+                    embedding_service=embedding_service,
+                    qdrant_service=qdrant_service,
+                    allow_create_collection=allow_create_collection,
+                    cache_tier=cache_tier,
+                )
         return {
             "source": existing_same_key,
             "duplicate": True,
             "ingestion_status": "unchanged",
             "chunks_count": len(chunks),
-            "indexed_count": 0,
-            "skipped_count": len(chunks),
+            "indexed_count": indexed_count,
+            "skipped_count": skipped_count,
         }
 
     existing_dup_hash = (
@@ -234,10 +262,12 @@ def ingest_external_source(
         "version": (version or "1").strip(),
         "permissions": normalized_perms,
         "content_hash": content_hash,
+        "cache_tier": cache_tier,
+        **(extra_metadata or {}),
     }
 
     registry = build_default_parser_registry()
-    if document_type in {"jira_issue", "pull_request", "commit", "api_spec", "config"}:
+    if document_type in {"jira_issue", "github_issue", "pull_request", "commit", "api_spec", "config"}:
         parser = registry.resolve(
             language=detected_lang,
             document_type=document_type,
@@ -387,6 +417,7 @@ def ingest_external_source(
             embedding_service=embedding_service,
             qdrant_service=qdrant_service,
             allow_create_collection=allow_create_collection,
+            cache_tier=cache_tier,
         )
 
     return {

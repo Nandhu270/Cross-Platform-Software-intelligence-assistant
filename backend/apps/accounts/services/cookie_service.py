@@ -37,13 +37,17 @@ def get_refresh_cookie(request) -> str | None:
     return request.COOKIES.get(settings.JWT_REFRESH_COOKIE_NAME)
 
 
-def set_refresh_cookie(response, refresh_token: str) -> None:
+def set_refresh_cookie(response, refresh_token: str, *, max_age: int | None = None) -> None:
     """Attach the refresh token as an HttpOnly cookie on the response."""
-    max_age = int(settings.SIMPLE_JWT["REFRESH_TOKEN_LIFETIME"].total_seconds())
+    resolved_max_age = (
+        max(1, int(max_age))
+        if max_age is not None
+        else int(settings.SIMPLE_JWT["REFRESH_TOKEN_LIFETIME"].total_seconds())
+    )
     response.set_cookie(
         key=settings.JWT_REFRESH_COOKIE_NAME,
         value=refresh_token,
-        max_age=max_age,
+        max_age=resolved_max_age,
         httponly=True,
         secure=settings.JWT_REFRESH_COOKIE_SECURE,
         samesite=settings.JWT_REFRESH_COOKIE_SAMESITE,

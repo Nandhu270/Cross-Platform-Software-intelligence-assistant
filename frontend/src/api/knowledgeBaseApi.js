@@ -7,7 +7,9 @@ export const knowledgeBaseApi = {
   },
 
   async indexRepository(repoId) {
-    const response = await httpClient.post(`/knowledge-base/repositories/${repoId}/index/`);
+    const response = await httpClient.post(`/knowledge-base/repositories/${repoId}/index/`, {
+      background: true,
+    });
     return response.data;
   },
 

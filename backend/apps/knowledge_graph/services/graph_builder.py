@@ -976,6 +976,7 @@ def _build_project_graph_atomic(*, project, storage_backend: StorageBackend) -> 
 
     source_type_to_entity = {
         "jira_issue": EntityType.ISSUE,
+        "github_issue": EntityType.ISSUE,
         "pull_request": EntityType.PULL_REQUEST,
         "commit": EntityType.COMMIT,
     }

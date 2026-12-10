@@ -3,6 +3,7 @@
 from rest_framework import serializers
 
 from apps.ingestion.models import FileProcessingStatus, Repository, SourceFile
+from apps.ingestion.services.ingestion_service import is_repository_job_active
 
 
 class RepositorySerializer(serializers.ModelSerializer):
@@ -20,6 +21,7 @@ class RepositorySerializer(serializers.ModelSerializer):
     stored_files = serializers.SerializerMethodField()
     skipped_files = serializers.SerializerMethodField()
     current_user_role = serializers.SerializerMethodField()
+    is_job_active = serializers.SerializerMethodField()
 
     class Meta:
         model = Repository
@@ -34,9 +36,15 @@ class RepositorySerializer(serializers.ModelSerializer):
             "repository_identifier",
             "default_branch",
             "latest_commit_sha",
+            "latest_commit_date",
+            "latest_commit_author",
+            "latest_commit_message",
+            "github_metadata",
             "is_private",
             "connection_status",
             "last_error",
+            "sync_progress",
+            "is_job_active",
             "ignored_files_count",
             "total_files",
             "stored_files",
@@ -47,6 +55,9 @@ class RepositorySerializer(serializers.ModelSerializer):
             "updated_at",
         )
         read_only_fields = fields
+
+    def get_is_job_active(self, obj):
+        return is_repository_job_active(obj.id)
 
     def get_total_files(self, obj):
         return getattr(obj, "total_files", obj.source_files.count())

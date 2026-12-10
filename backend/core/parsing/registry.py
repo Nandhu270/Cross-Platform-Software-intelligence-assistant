@@ -59,6 +59,7 @@ class ParserRegistry:
             "api_spec",
             "config",
             "jira_issue",
+            "github_issue",
             "pull_request",
             "commit",
         }:

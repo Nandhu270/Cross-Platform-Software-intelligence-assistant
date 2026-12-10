@@ -3,10 +3,11 @@
 import hashlib
 
 from django.db import transaction
+from django.db.models import F
 from django.utils import timezone
 from rest_framework import status
 
-from apps.knowledge_base.models import IndexingStatus, VectorIndexEntry
+from apps.knowledge_base.models import DocumentChunk, IndexingStatus, VectorIndexEntry
 from apps.knowledge_base.services.cloudflare_provider import (
     EmbeddingAuthError,
     EmbeddingConfigError,
@@ -287,5 +288,40 @@ def search_project_knowledge(
         authorized_hits.append(hit)
         if len(authorized_hits) >= limit:
             break
+
+    # Hydrate missing chunk content from MySQL (keeps Qdrant payloads slim without losing retrieval text).
+    missing_chunk_ids = [
+        str((hit.get("payload") or {}).get("chunk_id") or "")
+        for hit in authorized_hits
+        if not (hit.get("payload") or {}).get("content")
+        and (hit.get("payload") or {}).get("chunk_id")
+    ]
+    if missing_chunk_ids:
+        content_by_chunk_id = dict(
+            DocumentChunk.objects.filter(
+                project=project, chunk_id__in=missing_chunk_ids
+            ).values_list("chunk_id", "content")
+        )
+        for hit in authorized_hits:
+            payload = hit.get("payload")
+            if isinstance(payload, dict) and not payload.get("content"):
+                cid = str(payload.get("chunk_id") or "")
+                if cid in content_by_chunk_id:
+                    payload["content"] = content_by_chunk_id[cid]
+
+    # Update LRU access telemetry for returned chunks.
+    returned_chunk_ids = [
+        str((hit.get("payload") or {}).get("chunk_id") or "")
+        for hit in authorized_hits
+        if (hit.get("payload") or {}).get("chunk_id")
+    ]
+    if returned_chunk_ids:
+        VectorIndexEntry.objects.filter(
+            project=project,
+            chunk_id__in=returned_chunk_ids,
+        ).update(
+            last_accessed_at=timezone.now(),
+            access_count=F("access_count") + 1,
+        )
 
     return authorized_hits

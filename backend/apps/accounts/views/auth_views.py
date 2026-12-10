@@ -1,5 +1,6 @@
 """Authentication and password workflow API controllers."""
 
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
@@ -71,7 +72,15 @@ class RegisterView(APIView):
             },
             status=status.HTTP_201_CREATED,
         )
-        set_refresh_cookie(response, tokens.refresh_token)
+        set_refresh_cookie(
+            response,
+            tokens.refresh_token,
+            max_age=(
+                max(1, tokens.session_expires_at - int(timezone.now().timestamp()))
+                if tokens.session_expires_at is not None
+                else None
+            ),
+        )
         return response
 
 
@@ -101,7 +110,15 @@ class LoginView(APIView):
             },
             status=status.HTTP_200_OK,
         )
-        set_refresh_cookie(response, tokens.refresh_token)
+        set_refresh_cookie(
+            response,
+            tokens.refresh_token,
+            max_age=(
+                max(1, tokens.session_expires_at - int(timezone.now().timestamp()))
+                if tokens.session_expires_at is not None
+                else None
+            ),
+        )
         return response
 
 
@@ -124,7 +141,15 @@ class RefreshView(APIView):
             },
             status=status.HTTP_200_OK,
         )
-        set_refresh_cookie(response, tokens.refresh_token)
+        set_refresh_cookie(
+            response,
+            tokens.refresh_token,
+            max_age=(
+                max(1, tokens.session_expires_at - int(timezone.now().timestamp()))
+                if tokens.session_expires_at is not None
+                else None
+            ),
+        )
         return response
 
 

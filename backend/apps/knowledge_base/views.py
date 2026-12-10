@@ -36,6 +36,7 @@ from apps.knowledge_base.services.hybrid_search_service import (
 from apps.knowledge_base.services.indexing_service import (
     get_repository_index_status,
     index_repository_chunks,
+    start_background_index_repository,
 )
 
 
@@ -152,6 +153,30 @@ class RepositoryIndexView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request, repo_id):
+        raw_bg = request.data.get("background") if isinstance(request.data, dict) else None
+        if raw_bg is None:
+            raw_bg = request.query_params.get("background")
+        is_bg = raw_bg is True or str(raw_bg or "").strip().lower() in {"1", "true", "yes"}
+
+        if is_bg:
+            result = start_background_index_repository(
+                user=request.user, repository_id=repo_id
+            )
+            return Response(
+                {
+                    "repository_id": result["repository_id"],
+                    "project_id": result["project_id"],
+                    "tenant_id": result["tenant_id"],
+                    "total_entries": result["total_entries"],
+                    "indexed_count": result["indexed_count"],
+                    "skipped_count": 0,
+                    "failed_count": result["failed_count"],
+                    "background": True,
+                    "sync_progress": result["sync_progress"],
+                },
+                status=status.HTTP_202_ACCEPTED,
+            )
+
         result = index_repository_chunks(user=request.user, repository_id=repo_id)
         return Response(
             {

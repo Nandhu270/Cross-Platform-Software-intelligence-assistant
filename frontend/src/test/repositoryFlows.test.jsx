@@ -227,4 +227,160 @@ describe('Phase 3 Repository Connection & Details UI', () => {
     await user.click(screen.getByRole('button', { name: /view/i }));
     expect(await screen.findByText('print("hello from repo")')).toBeInTheDocument();
   });
+
+  it('shows sync progress and Retry Re-sync when stale syncing state has no active worker', async () => {
+    ingestionApi.getRepository.mockResolvedValue({
+      id: 'repo-sync-1',
+      project_id: 'proj-1',
+      project_name: 'Core Platform',
+      provider: 'github',
+      repository_url: 'https://github.com/acme/large',
+      repository_identifier: 'acme/large',
+      default_branch: 'main',
+      latest_commit_sha: '',
+      is_private: false,
+      connection_status: 'syncing',
+      is_job_active: false,
+      sync_progress: {
+        stage: 'indexing_vectors',
+        message: 'Indexing chunks into Qdrant (50 / 100)...',
+        files_processed: 20,
+        files_total: 40,
+        chunks_generated: 100,
+        chunks_indexed: 50,
+        chunks_total: 100,
+      },
+      last_error: '',
+      ignored_files_count: 2,
+      stored_files: 20,
+      skipped_files: 0,
+      current_user_role: 'owner',
+    });
+    ingestionApi.listRepositoryFiles.mockResolvedValue([]);
+    knowledgeBaseApi.getRepositoryIndexStatus.mockResolvedValue({
+      indexed_count: 50,
+      failed_count: 0,
+      pending_count: 50,
+    });
+
+    renderApp('/repositories/repo-sync-1');
+
+    expect(await screen.findByText('acme/large')).toBeInTheDocument();
+    expect(screen.getByText(/indexing chunks into qdrant \(50 \/ 100\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/qdrant indexed: 50 \/ 100/i)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /retry re-sync/i })).toBeEnabled();
+  });
+
+  it('displays GitHub metadata, commit date, commits, PRs, and issues tabs', async () => {
+    const user = userEvent.setup();
+    ingestionApi.getRepository.mockResolvedValue({
+      id: 'repo-gh-1',
+      project_id: 'proj-1',
+      project_name: 'Core Platform',
+      provider: 'github',
+      repository_url: 'https://github.com/acme/dhis',
+      repository_identifier: 'acme/dhis',
+      default_branch: 'master',
+      latest_commit_sha: '4b9d9476661b1234',
+      latest_commit_date: '2026-12-09T18:30:00Z',
+      latest_commit_author: 'Alice Dev',
+      latest_commit_message: 'feat: publish release metadata',
+      github_metadata: {
+        description: 'Core health info system',
+        primary_language: 'Java',
+        license_name: 'BSD-3-Clause',
+        topics: ['java', 'dhis2'],
+        stargazers_count: 150,
+        forks_count: 80,
+        open_issues_count: 14,
+        recent_commits: [
+          {
+            sha: '4b9d9476661b1234',
+            short_sha: '4b9d9476661b',
+            message: 'feat: publish release metadata',
+            author: 'Alice Dev',
+            date: '2026-12-09T18:30:00Z',
+            html_url: 'https://github.com/acme/dhis/commit/4b9d9476661b',
+          },
+        ],
+        recent_pull_requests: [
+          {
+            number: 88,
+            title: 'Speed up tarball ingestion',
+            state: 'open',
+            author: 'alice',
+            head_branch: 'feat/fast',
+            base_branch: 'master',
+            updated_at: '2026-12-09T17:00:00Z',
+            html_url: 'https://github.com/acme/dhis/pull/88',
+          },
+        ],
+        recent_issues: [
+          {
+            number: 99,
+            title: 'Capture commit timestamp cleanly',
+            state: 'open',
+            author: 'bob',
+            labels: ['enhancement'],
+            updated_at: '2026-12-09T15:00:00Z',
+            html_url: 'https://github.com/acme/dhis/issues/99',
+          },
+        ],
+        branches: [{ name: 'master', sha: '4b9d9476661b1234', protected: true }],
+        releases: [{ tag_name: 'v2.41.0', name: '2.41.0', published_at: '2026-12-01T00:00:00Z' }],
+        languages: [{ language: 'Java', bytes: 8000, percentage: 80.0 }],
+        contributors: [{ login: 'alice', contributions: 210, html_url: 'https://github.com/alice' }],
+        workflow_runs: [
+          {
+            id: 55,
+            name: 'Maven CI',
+            display_title: 'Build and test',
+            status: 'completed',
+            conclusion: 'success',
+            head_branch: 'master',
+            updated_at: '2026-12-09T18:40:00Z',
+          },
+        ],
+      },
+      is_private: false,
+      connection_status: 'synced',
+      last_error: '',
+      ignored_files_count: 5,
+      stored_files: 100,
+      skipped_files: 2,
+      current_user_role: 'owner',
+    });
+    ingestionApi.listRepositoryFiles.mockResolvedValue([]);
+    knowledgeBaseApi.getRepositoryIndexStatus.mockResolvedValue({
+      indexed_count: 120,
+      on_demand_count: 15,
+      failed_count: 0,
+      pending_count: 0,
+    });
+
+    renderApp('/repositories/repo-gh-1');
+
+    expect(await screen.findByText('acme/dhis')).toBeInTheDocument();
+    expect(screen.getByText(/VectorDB: 120 indexed \(15 cached\)/i)).toBeInTheDocument();
+    expect(screen.getByText('Core health info system')).toBeInTheDocument();
+    expect(screen.getByText(/by alice dev/i)).toBeInTheDocument();
+    expect(screen.getByText(/★ 150 · forks 80 · issues 14/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /commits \(1\)/i }));
+    expect(await screen.findByText(/view commit/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /pull requests \(1\)/i }));
+    expect(await screen.findByText(/#88 speed up tarball ingestion/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /issues \(1\)/i }));
+    expect(await screen.findByText(/#99 capture commit timestamp cleanly/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /branches \(1\)/i }));
+    expect(await screen.findByText('2.41.0')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /insights & ci/i }));
+    expect(await screen.findByText(/80%/i)).toBeInTheDocument();
+    expect(await screen.findByText(/210 commits/i)).toBeInTheDocument();
+    expect(await screen.findByText(/maven ci/i)).toBeInTheDocument();
+  });
 });

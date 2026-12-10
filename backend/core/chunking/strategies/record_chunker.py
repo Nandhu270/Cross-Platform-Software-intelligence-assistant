@@ -12,7 +12,7 @@ class SoftwareRecordChunker(BaseChunkingStrategy):
     """Chunk Jira issues, Pull Requests, and Commits while preserving provenance and ACLs."""
 
     name = "software_record_chunker"
-    supported_document_types = ("jira_issue", "pull_request", "commit")
+    supported_document_types = ("jira_issue", "github_issue", "pull_request", "commit")
 
     def supports(self, document: CanonicalDocument) -> bool:
         if document.document_type not in self.supported_document_types:
@@ -27,7 +27,7 @@ class SoftwareRecordChunker(BaseChunkingStrategy):
         config: ChunkingConfig,
         token_counter: TokenCounter,
     ) -> list[CanonicalChunk]:
-        if document.document_type == "jira_issue":
+        if document.document_type in {"jira_issue", "github_issue"}:
             return self._chunk_jira(document, config=config, token_counter=token_counter)
         if document.document_type == "pull_request":
             return self._chunk_pr(document, config=config, token_counter=token_counter)
@@ -46,8 +46,10 @@ class SoftwareRecordChunker(BaseChunkingStrategy):
         summary = str(meta.get("summary") or meta.get("title") or issue_key)
         total_lines = max(1, len(document.content.splitlines()))
 
+        is_github = document.document_type == "github_issue"
+        label = "GitHub Issue" if is_github else "Jira Issue"
         overview_lines = [
-            f"Jira Issue: {issue_key} — {summary}",
+            f"{label}: {issue_key} — {summary}",
             f"Type: {meta.get('issue_type', '')} | Status: {meta.get('issue_status', '')} | Priority: {meta.get('priority', '')}",
         ]
         if meta.get("labels"):
@@ -63,7 +65,7 @@ class SoftwareRecordChunker(BaseChunkingStrategy):
 
         overview_text = "\n".join(overview_lines).strip()
         common_meta = {
-            "source_type": "jira_issue",
+            "source_type": document.document_type,
             "issue_id": issue_id,
             "issue_key": issue_key,
             "issue_status": meta.get("issue_status", ""),
@@ -72,6 +74,7 @@ class SoftwareRecordChunker(BaseChunkingStrategy):
             "headings": [f"{issue_key}: {summary}"],
             "created_at": meta.get("created_at", ""),
             "updated_at": meta.get("updated_at", ""),
+            "timestamp": meta.get("updated_at") or meta.get("created_at") or "",
             "permissions": meta.get("permissions") or {},
         }
 
@@ -174,6 +177,10 @@ class SoftwareRecordChunker(BaseChunkingStrategy):
         ]
         if meta.get("commit_sha"):
             lines.append(f"Commit SHA: {meta['commit_sha']}")
+        if meta.get("updated_at") or meta.get("created_at") or meta.get("merged_at"):
+            lines.append(
+                f"Timestamps: created={meta.get('created_at', '')}, updated={meta.get('updated_at', '')}, merged={meta.get('merged_at', '')}"
+            )
         if meta.get("source_url"):
             lines.append(f"URL: {meta['source_url']}")
         if meta.get("description"):
@@ -198,6 +205,7 @@ class SoftwareRecordChunker(BaseChunkingStrategy):
             "headings": [f"PR #{pr_number}: {title}"],
             "created_at": meta.get("created_at", ""),
             "updated_at": meta.get("updated_at", ""),
+            "timestamp": meta.get("merged_at") or meta.get("updated_at") or meta.get("created_at") or "",
             "permissions": meta.get("permissions") or {},
         }
 

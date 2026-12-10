@@ -41,6 +41,25 @@ export function ConnectRepositoryPage() {
     loadData();
   }, [loadData]);
 
+  const hasActiveSync = repositories.some(
+    (r) => r.connection_status === 'syncing' && r.is_job_active !== false
+  );
+
+  useEffect(() => {
+    if (!hasActiveSync) {
+      return undefined;
+    }
+    const timer = setInterval(async () => {
+      try {
+        const latest = await ingestionApi.listProjectRepositories(projectId);
+        setRepositories(latest);
+      } catch {
+        // Ignore transient polling errors; next tick will retry.
+      }
+    }, 1500);
+    return () => clearInterval(timer);
+  }, [hasActiveSync, projectId]);
+
   const role = project?.current_user_role;
   const canIngest = role === 'owner' || role === 'admin' || role === 'member';
 
@@ -56,9 +75,15 @@ export function ConnectRepositoryPage() {
         const filtered = prev.filter((r) => r.id !== connected.id);
         return [connected, ...filtered];
       });
-      setSuccess(
-        `Ingested ${connected.repository_identifier} (${connected.stored_files} stored files).`
-      );
+      if (connected.connection_status === 'syncing') {
+        setSuccess(
+          `Started background sync for ${connected.repository_identifier}. Progress will update automatically.`
+        );
+      } else {
+        setSuccess(
+          `Ingested ${connected.repository_identifier} (${connected.stored_files} stored files).`
+        );
+      }
     } catch (err) {
       // Refresh repository list so failed sync status/last_error is visible immediately.
       const updated = await ingestionApi
@@ -80,9 +105,15 @@ export function ConnectRepositoryPage() {
       setRepositories((prev) =>
         prev.map((r) => (r.id === repoId ? synced : r))
       );
-      setSuccess(
-        `Synced ${synced.repository_identifier} (${synced.stored_files} stored files).`
-      );
+      if (synced.connection_status === 'syncing') {
+        setSuccess(
+          `Started background sync for ${synced.repository_identifier}.`
+        );
+      } else {
+        setSuccess(
+          `Synced ${synced.repository_identifier} (${synced.stored_files} stored files).`
+        );
+      }
     } catch (err) {
       setError(extractApiError(err).message);
       const updated = await ingestionApi

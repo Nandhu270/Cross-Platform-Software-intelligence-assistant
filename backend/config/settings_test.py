@@ -38,3 +38,4 @@ PASSWORD_HASHERS = ["django.contrib.auth.hashers.MD5PasswordHasher"]
 LOCAL_STORAGE_ROOT = Path(tempfile.gettempdir()) / "universal_assistant_test_storage"
 INGESTION_STORE_RAW_FILES = False
 INGESTION_AUTO_INDEX_ON_SYNC = False
+GITHUB_ON_DEMAND_LOOKUP_ENABLED = False

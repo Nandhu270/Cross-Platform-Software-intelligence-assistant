@@ -31,6 +31,7 @@ export const ingestionApi = {
   async connectRepository(projectId, repositoryUrl) {
     const response = await httpClient.post(`/projects/${projectId}/repositories/`, {
       repository_url: repositoryUrl,
+      background: true,
     });
     return response.data.repository;
   },
@@ -41,7 +42,9 @@ export const ingestionApi = {
   },
 
   async syncRepository(repoId) {
-    const response = await httpClient.post(`/repositories/${repoId}/sync/`);
+    const response = await httpClient.post(`/repositories/${repoId}/sync/`, {
+      background: true,
+    });
     return response.data.repository;
   },
 

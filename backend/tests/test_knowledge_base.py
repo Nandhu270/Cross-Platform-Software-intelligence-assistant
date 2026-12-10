@@ -163,6 +163,39 @@ def test_cloudflare_provider_parses_1024_dim_batch_and_validates_errors():
             http_client=httpx.Client(transport=httpx.MockTransport(broken_transport)),
         ).embed_query("test")
 
+    # Concurrent batch ordering & 429 retry backoff
+    attempts = {"count": 0}
+
+    def retry_and_concurrent_handler(request: httpx.Request) -> httpx.Response:
+        import json
+
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            return httpx.Response(429, headers={"Retry-After": "0"}, json={"success": False})
+        texts = json.loads(request.read())["text"]
+        # Encode first char ordinal in dense[0] so ordering is verifiable across batches
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "result": {
+                    "data": [_make_deterministic_dense(float(ord(t[0]))) for t in texts],
+                },
+            },
+        )
+
+    retry_provider = CloudflareBgeM3Provider(
+        account_id="acct-123",
+        api_key="good-key",
+        batch_size=1,
+        concurrency=2,
+        max_retries=1,
+        http_client=httpx.Client(transport=httpx.MockTransport(retry_and_concurrent_handler)),
+    )
+    ordered = retry_provider.embed_texts(["Alpha", "Beta", "Gamma"])
+    assert [v[0] for v in ordered] == [float(ord("A")), float(ord("B")), float(ord("G"))]
+    assert attempts["count"] == 4
+
 
 def test_qdrant_service_upsert_dense_sparse_hybrid_update_delete_and_isolation():
     client = _create_in_memory_gridlink_qdrant()

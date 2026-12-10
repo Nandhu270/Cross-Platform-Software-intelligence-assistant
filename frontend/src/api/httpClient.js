@@ -47,7 +47,7 @@ function readCsrfCookie() {
 }
 
 function resolveCsrfToken() {
-  return inMemoryCsrfToken || readCsrfCookie();
+  return readCsrfCookie() || inMemoryCsrfToken;
 }
 
 function shouldSkipRefresh(url = '') {

@@ -365,3 +365,170 @@ def test_streamlined_github_connect_chunks_in_memory_and_indexes_to_qdrant_witho
     assert status_resp.status_code == 200
     assert status_resp.json()["indexed_count"] >= 1
     assert VectorIndexEntry.objects.filter(repository_id=repo_id, indexing_status=IndexingStatus.INDEXED).exists()
+
+    # Slim Qdrant payload check: full chunk 'content' is NOT duplicated in Qdrant points
+    stored_points = qdrant.retrieve_chunks(tenant_id=org_id, project_id=proj_id)
+    assert len(stored_points) >= 1
+    assert all("content" not in pt["payload"] for pt in stored_points)
+
+    # Search still returns full chunk 'content' hydrated from MySQL DocumentChunk
+    search_resp = api.post(
+        f"/api/knowledge-base/projects/{proj_id}/search/",
+        {"query": "compute_total", "mode": "hybrid"},
+        format="json",
+    )
+    assert search_resp.status_code == 200
+    results = search_resp.json()["results"]
+    assert len(results) >= 1
+    assert any("compute_total" in r["payload"].get("content", "") for r in results)
+
+
+@pytest.mark.django_db
+def test_two_tier_on_demand_lru_eviction_keeps_core_pinned_and_retains_mysql_text(
+    monkeypatch, settings
+):
+    from datetime import timedelta
+    from django.utils import timezone
+    from apps.knowledge_base.models import CacheTier, DocumentChunk, ExternalSourceDocument, ExternalSourceType
+    from apps.knowledge_base.services.indexing_service import (
+        evict_stale_on_demand_vectors,
+        index_chunk_collection,
+    )
+    from apps.knowledge_base.services.hybrid_search_service import search_project_knowledge
+    from apps.organizations.models import Membership, Organization
+    from apps.projects.models import Project
+
+    settings.QDRANT_ON_DEMAND_MAX_CHUNKS = 2
+    settings.QDRANT_ON_DEMAND_TTL_DAYS = 14
+    settings.QDRANT_STORE_CONTENT = False
+
+    user = User.objects.create_user(email="tier@example.com", password="Password123!")
+    org = Organization.objects.create(name="Tier Org", slug="tier-org", owner=user)
+    Membership.objects.create(organization=org, user=user, role=OrganizationRole.OWNER)
+    project = Project.objects.create(organization=org, name="Tier Proj", created_by=user)
+
+    mem_client = QdrantClient(":memory:")
+    qdrant = QdrantService(collection_name="gridlink", client=mem_client)
+    qdrant.ensure_collection(allow_create=True)
+
+    def cf_handler(request: httpx.Request) -> httpx.Response:
+        texts = json.loads(request.read().decode("utf-8"))["text"]
+        return httpx.Response(
+            200,
+            json={"success": True, "result": {"data": [_keyword_dense(t) for t in texts]}},
+        )
+
+    embedder = EmbeddingService(
+        dense_provider=CloudflareBgeM3Provider(
+            account_id="acct",
+            api_key="key",
+            http_client=httpx.Client(transport=httpx.MockTransport(cf_handler)),
+        )
+    )
+
+    core_src = ExternalSourceDocument.objects.create(
+        project=project,
+        source_type=ExternalSourceType.MARKDOWN,
+        external_id="core-doc-1",
+        title="Core Arch",
+        file_path="docs/arch.md",
+        language="markdown",
+        document_type="documentation",
+        content_hash="core-h1",
+    )
+    core_chunk = DocumentChunk.objects.create(
+        project=project,
+        external_source=core_src,
+        chunk_id="core-c1",
+        document_type="documentation",
+        language="markdown",
+        file_path="docs/arch.md",
+        start_line=1,
+        end_line=5,
+        content="Core architecture login overview",
+        content_hash="core-c1-h",
+        source_location={"file_path": "docs/arch.md", "start_line": 1, "end_line": 5},
+    )
+    index_chunk_collection(
+        project=project,
+        chunks=[core_chunk],
+        external_source=core_src,
+        embedding_service=embedder,
+        qdrant_service=qdrant,
+        cache_tier=CacheTier.CORE,
+    )
+
+    def _make_ondemand(idx: int, text: str) -> tuple[ExternalSourceDocument, DocumentChunk]:
+        src = ExternalSourceDocument.objects.create(
+            project=project,
+            source_type=ExternalSourceType.COMMIT,
+            external_id=f"ondemand:commit-{idx}",
+            title=f"Commit {idx}",
+            file_path=f"github/commits/c{idx}.json",
+            language="commit",
+            document_type="commit",
+            content_hash=f"od-h-{idx}",
+        )
+        ch = DocumentChunk.objects.create(
+            project=project,
+            external_source=src,
+            chunk_id=f"od-c-{idx}",
+            document_type="commit",
+            language="commit",
+            file_path=f"github/commits/c{idx}.json",
+            start_line=1,
+            end_line=3,
+            content=text,
+            content_hash=f"od-ch-{idx}",
+            source_location={"file_path": f"github/commits/c{idx}.json", "start_line": 1, "end_line": 3},
+        )
+        return src, ch
+
+    s1, c1 = _make_ondemand(1, "Old commit auth fix")
+    s2, c2 = _make_ondemand(2, "Database schema migration")
+    index_chunk_collection(
+        project=project, chunks=[c1], external_source=s1, embedding_service=embedder, qdrant_service=qdrant, cache_tier=CacheTier.ON_DEMAND
+    )
+    index_chunk_collection(
+        project=project, chunks=[c2], external_source=s2, embedding_service=embedder, qdrant_service=qdrant, cache_tier=CacheTier.ON_DEMAND
+    )
+
+    # Simulate c2 and c1 both being older initially, then c1 being refreshed by a search hit
+    VectorIndexEntry.objects.filter(chunk_id__in=["od-c-1", "od-c-2"]).update(
+        last_accessed_at=timezone.now() - timedelta(hours=3)
+    )
+    hits = search_project_knowledge(
+        user=user,
+        project_id=project.id,
+        query="auth fix",
+        limit=1,
+        embedding_service=embedder,
+        qdrant_service=qdrant,
+    )
+    assert [h["payload"]["chunk_id"] for h in hits] == ["od-c-1"]
+    assert VectorIndexEntry.objects.get(chunk_id="od-c-1").access_count >= 2
+
+    # Adding 3rd on_demand chunk (cap = 2) must evict LRU (od-c-2) from Qdrant while keeping core-c1 and MySQL row!
+    s3, c3 = _make_ondemand(3, "Newest PR discussion")
+    index_chunk_collection(
+        project=project, chunks=[c3], external_source=s3, embedding_service=embedder, qdrant_service=qdrant, cache_tier=CacheTier.ON_DEMAND
+    )
+
+    assert VectorIndexEntry.objects.get(chunk_id="core-c1").indexing_status == IndexingStatus.INDEXED
+    assert VectorIndexEntry.objects.get(chunk_id="od-c-1").indexing_status == IndexingStatus.INDEXED
+    assert VectorIndexEntry.objects.get(chunk_id="od-c-3").indexing_status == IndexingStatus.INDEXED
+    assert VectorIndexEntry.objects.get(chunk_id="od-c-2").indexing_status == IndexingStatus.EVICTED
+    assert DocumentChunk.objects.filter(chunk_id="od-c-2").exists()
+    qdrant_ids = {p["payload"]["chunk_id"] for p in qdrant.retrieve_chunks(tenant_id=str(org.id), project_id=str(project.id))}
+    assert "core-c1" in qdrant_ids
+    assert "od-c-3" in qdrant_ids
+    assert "od-c-2" not in qdrant_ids
+
+    # TTL eviction also clears expired on_demand vectors without touching core
+    VectorIndexEntry.objects.filter(chunk_id="od-c-1").update(
+        last_accessed_at=timezone.now() - timedelta(days=20)
+    )
+    evict_res = evict_stale_on_demand_vectors(project=project, incoming_count=0, qdrant_service=qdrant)
+    assert evict_res["evicted_vectors"] == 1
+    assert VectorIndexEntry.objects.get(chunk_id="od-c-1").indexing_status == IndexingStatus.EVICTED
+    assert VectorIndexEntry.objects.get(chunk_id="core-c1").indexing_status == IndexingStatus.INDEXED

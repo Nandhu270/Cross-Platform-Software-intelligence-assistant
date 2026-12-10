@@ -32,6 +32,7 @@ class RetrievedEvidence:
     issue_key: str = ""
     pr_number: str = ""
     commit_sha: str = ""
+    timestamp: str = ""
 
     def to_citation_dict(self, *, referenced: bool = False) -> dict:
         """Return API-serializable source citation derived strictly from Qdrant metadata."""
@@ -64,6 +65,8 @@ class RetrievedEvidence:
             data["pr_number"] = self.pr_number
         if self.commit_sha:
             data["commit_sha"] = self.commit_sha
+        if self.timestamp:
+            data["timestamp"] = self.timestamp
         return data
 
 
@@ -166,6 +169,13 @@ def construct_grounded_context(
         issue_key = str(payload.get("issue_key") or "")
         pr_number = str(payload.get("pr_number") or "")
         commit_sha = str(payload.get("commit_sha") or "")
+        branch = str(payload.get("branch") or "")
+        timestamp = str(
+            payload.get("timestamp")
+            or payload.get("updated_at")
+            or payload.get("created_at")
+            or ""
+        )
         content = str(payload.get("content") or "").strip()
 
         header_parts = [f"[{label}] {file_path}:{start_line}-{end_line}"]
@@ -181,8 +191,12 @@ def construct_grounded_context(
             header_parts.append(f"symbol={qualified_name or symbol_name}")
         if language:
             header_parts.append(f"language={language}")
+        if branch:
+            header_parts.append(f"branch={branch}")
         if source_commit_sha:
             header_parts.append(f"commit={source_commit_sha[:12]}")
+        if timestamp:
+            header_parts.append(f"timestamp={timestamp}")
         if source_url:
             header_parts.append(f"url={source_url}")
 
@@ -217,6 +231,7 @@ def construct_grounded_context(
                 issue_key=issue_key,
                 pr_number=pr_number,
                 commit_sha=commit_sha,
+                timestamp=timestamp,
             )
         )
 
