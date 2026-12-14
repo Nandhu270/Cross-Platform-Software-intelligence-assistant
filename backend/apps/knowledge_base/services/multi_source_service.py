@@ -1,6 +1,7 @@
 """Multi-source ingestion, duplicate detection, parsing, chunking, and indexing service."""
 
 import hashlib
+import json
 from datetime import datetime
 
 from django.conf import settings
@@ -28,7 +29,13 @@ from apps.projects.services.project_service import get_project_for_user
 from config.exceptions import ServiceError
 from core.chunking.models import CanonicalDocument
 from core.chunking.pipeline import build_default_chunking_router
-from core.parsing.models import ParseErrorRecord, ParseResult, validate_parse_result
+from core.parsing.models import (
+    ParseErrorRecord,
+    ParseResult,
+    ParsedImport,
+    ParsedSymbol,
+    validate_parse_result,
+)
 from core.parsing.pipeline import build_default_parser_registry, parse_source_content
 from core.storage.base import StorageBackend
 from core.storage.factory import get_storage_backend
@@ -357,53 +364,13 @@ def ingest_external_source(
             if parse_result.language == "pdf"
             else raw_bytes.decode("utf-8", errors="replace")
         )
-        chunk_config = get_chunking_config()
-        router = build_default_chunking_router(config=chunk_config)
-        canonical_doc = CanonicalDocument(
-            document_id=str(source_obj.id),
-            project_id=str(project.id),
-            organization_id=str(project.organization_id),
-            repository_id=str(repository.id) if repository else "",
-            file_path=logical_path,
-            language=parse_result.language,
-            document_type=parse_result.document_type,
-            content=canonical_content,
-            source_commit_sha=str(parse_result.source_metadata.get("commit_sha") or ""),
+        persisted_chunks = _chunk_and_persist_external_source(
+            project=project,
+            repository=repository,
+            source_obj=source_obj,
             parse_result=parse_result,
-            source_metadata=parse_result.source_metadata,
+            canonical_content=canonical_content,
         )
-        canonical_chunks = router.chunk_document(canonical_doc, config=chunk_config)
-
-        new_chunk_ids = [c.chunk_id for c in canonical_chunks]
-        DocumentChunk.objects.filter(external_source=source_obj).exclude(
-            chunk_id__in=new_chunk_ids
-        ).delete()
-
-        persisted_chunks: list[DocumentChunk] = []
-        for c in canonical_chunks:
-            loc = c.source_location
-            persisted, _ = DocumentChunk.objects.update_or_create(
-                project=project,
-                chunk_id=c.chunk_id,
-                defaults={
-                    "repository": repository,
-                    "parsed_document": None,
-                    "external_source": source_obj,
-                    "parent_chunk_id": c.parent_chunk_id,
-                    "document_type": c.document_type,
-                    "language": str(c.metadata.get("language", source_obj.language)),
-                    "file_path": str(loc["file_path"]),
-                    "start_line": int(loc["start_line"]),
-                    "end_line": int(loc["end_line"]),
-                    "token_count": int(c.metadata.get("token_count", 0)),
-                    "content": c.content,
-                    "content_hash": c.content_hash,
-                    "chunk_version": c.chunk_version,
-                    "metadata": c.metadata,
-                    "source_location": loc,
-                },
-            )
-            persisted_chunks.append(persisted)
 
     indexed_count = 0
     skipped_count = 0
@@ -441,6 +408,140 @@ def list_project_external_sources(*, user, project_id, source_type: str | None =
     if source_type:
         qs = qs.filter(source_type=source_type.strip().lower())
     return [src for src in qs if _user_can_access_source(src, membership.role)]
+
+
+def _chunk_and_persist_external_source(
+    *,
+    project,
+    repository,
+    source_obj: ExternalSourceDocument,
+    parse_result: ParseResult,
+    canonical_content: str,
+) -> list[DocumentChunk]:
+    """Chunk a parsed ExternalSourceDocument and persist its DocumentChunk rows."""
+    chunk_config = get_chunking_config()
+    router = build_default_chunking_router(config=chunk_config)
+    canonical_doc = CanonicalDocument(
+        document_id=str(source_obj.id),
+        project_id=str(project.id),
+        organization_id=str(project.organization_id),
+        repository_id=str(repository.id) if repository else "",
+        file_path=source_obj.file_path,
+        language=parse_result.language,
+        document_type=parse_result.document_type,
+        content=canonical_content,
+        source_commit_sha=str(parse_result.source_metadata.get("commit_sha") or ""),
+        parse_result=parse_result,
+        source_metadata=parse_result.source_metadata,
+    )
+    canonical_chunks = router.chunk_document(canonical_doc, config=chunk_config)
+
+    new_chunk_ids = [c.chunk_id for c in canonical_chunks]
+    DocumentChunk.objects.filter(external_source=source_obj).exclude(
+        chunk_id__in=new_chunk_ids
+    ).delete()
+
+    persisted_chunks: list[DocumentChunk] = []
+    for c in canonical_chunks:
+        loc = c.source_location
+        persisted, _ = DocumentChunk.objects.update_or_create(
+            project=project,
+            chunk_id=c.chunk_id,
+            defaults={
+                "repository": repository,
+                "parsed_document": None,
+                "external_source": source_obj,
+                "parent_chunk_id": c.parent_chunk_id,
+                "document_type": c.document_type,
+                "language": str(c.metadata.get("language", source_obj.language)),
+                "file_path": str(loc["file_path"]),
+                "start_line": int(loc["start_line"]),
+                "end_line": int(loc["end_line"]),
+                "token_count": int(c.metadata.get("token_count", 0)),
+                "content": c.content,
+                "content_hash": c.content_hash,
+                "chunk_version": c.chunk_version,
+                "metadata": c.metadata,
+                "source_location": loc,
+            },
+        )
+        persisted_chunks.append(persisted)
+    return persisted_chunks
+
+
+def _reconstruct_external_content(source_obj: ExternalSourceDocument, meta: dict) -> str:
+    """Rebuild canonical text for chunkless ExternalSourceDocuments from stored payload metadata."""
+    if meta.get("extracted_text"):
+        return str(meta["extracted_text"])
+    sections = meta.get("sections")
+    if isinstance(sections, list) and sections:
+        parts: list[str] = []
+        for sec in sections:
+            if not isinstance(sec, dict):
+                continue
+            heading = str(sec.get("heading") or "").strip()
+            body = str(sec.get("content") or "").strip()
+            if heading and heading not in body:
+                parts.append(f"# {heading}\n{body}".strip())
+            elif body:
+                parts.append(body)
+        if parts:
+            return "\n\n".join(parts)
+    return json.dumps(meta, ensure_ascii=False, default=str)
+
+
+def rechunk_missing_repository_external_sources(repository: Repository) -> list[DocumentChunk]:
+    """Ensure every repository ExternalSourceDocument has persisted DocumentChunks."""
+    missing_sources = (
+        ExternalSourceDocument.objects.filter(repository=repository)
+        .exclude(external_id__startswith="ondemand:")
+        .filter(chunks__isnull=True)
+        .distinct()
+    )
+    created_chunks: list[DocumentChunk] = []
+    for source_obj in missing_sources:
+        payload = source_obj.parsed_payload or {}
+        meta = dict(payload.get("source_metadata") or {})
+        symbols = [
+            ParsedSymbol(**sym)
+            for sym in payload.get("symbols", [])
+            if isinstance(sym, dict)
+        ]
+        imports = [
+            ParsedImport(**imp)
+            for imp in payload.get("imports", [])
+            if isinstance(imp, dict)
+        ]
+        errors = [
+            ParseErrorRecord(**err)
+            for err in payload.get("errors", [])
+            if isinstance(err, dict)
+        ]
+        parse_result = ParseResult(
+            document_id=str(source_obj.id),
+            file_path=str(payload.get("file_path") or source_obj.file_path),
+            language=str(payload.get("language") or source_obj.language),
+            document_type=str(payload.get("document_type") or source_obj.document_type),
+            symbols=symbols,
+            imports=imports,
+            source_metadata=meta,
+            parser_name=str(payload.get("parser_name") or "stored_payload"),
+            parser_version=str(payload.get("parser_version") or "1.0.0"),
+            status=str(payload.get("status") or source_obj.parse_status or "parsed"),
+            errors=errors,
+        )
+        canonical_content = _reconstruct_external_content(source_obj, meta)
+        with transaction.atomic():
+            created_chunks.extend(
+                _chunk_and_persist_external_source(
+                    project=repository.project,
+                    repository=repository,
+                    source_obj=source_obj,
+                    parse_result=parse_result,
+                    canonical_content=canonical_content,
+                )
+            )
+    return created_chunks
 
 
 def index_project_external_source(

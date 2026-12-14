@@ -81,7 +81,7 @@ export function ConnectRepositoryPage() {
         );
       } else {
         setSuccess(
-          `Ingested ${connected.repository_identifier} (${connected.stored_files} stored files).`
+          `Processed and chunked ${connected.repository_identifier} (${connected.stored_files} files in memory).`
         );
       }
     } catch (err) {
@@ -111,7 +111,7 @@ export function ConnectRepositoryPage() {
         );
       } else {
         setSuccess(
-          `Synced ${synced.repository_identifier} (${synced.stored_files} stored files).`
+          `Synced and chunked ${synced.repository_identifier} (${synced.stored_files} files processed in memory).`
         );
       }
     } catch (err) {

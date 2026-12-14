@@ -67,6 +67,7 @@ def get_embedding_service() -> EmbeddingService:
         model=settings.EMBEDDING_MODEL,
         dimensions=settings.QDRANT_DENSE_DIM,
         batch_size=settings.EMBEDDING_BATCH_SIZE,
+        max_batch_chars=getattr(settings, "EMBEDDING_MAX_BATCH_CHARS", 40000),
         concurrency=getattr(settings, "EMBEDDING_CONCURRENCY", 4),
         max_retries=getattr(settings, "EMBEDDING_MAX_RETRIES", 2),
         timeout_seconds=settings.EMBEDDING_TIMEOUT_SECONDS,

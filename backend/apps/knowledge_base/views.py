@@ -301,21 +301,25 @@ class RepositoryIndexStatusView(APIView):
 
     def get(self, request, repo_id):
         result = get_repository_index_status(user=request.user, repository_id=repo_id)
-        return Response(
-            {
-                "repository_id": result["repository_id"],
-                "project_id": result["project_id"],
-                "tenant_id": result["tenant_id"],
-                "total_entries": result["total_entries"],
-                "indexed_count": result["indexed_count"],
-                "failed_count": result["failed_count"],
-                "pending_count": result["pending_count"],
-                "entries": VectorIndexEntrySerializer(
-                    result["entries"], many=True
-                ).data,
-            },
-            status=status.HTTP_200_OK,
-        )
+        include_entries = str(
+            request.query_params.get("include_entries", "")
+        ).strip().lower() in {"1", "true", "yes"}
+        payload = {
+            "repository_id": result["repository_id"],
+            "project_id": result["project_id"],
+            "tenant_id": result["tenant_id"],
+            "total_entries": result["total_entries"],
+            "indexed_count": result["indexed_count"],
+            "failed_count": result["failed_count"],
+            "pending_count": result["pending_count"],
+            "evicted_count": result["evicted_count"],
+            "on_demand_count": result["on_demand_count"],
+        }
+        if include_entries:
+            payload["entries"] = VectorIndexEntrySerializer(
+                result["entries"], many=True
+            ).data
+        return Response(payload, status=status.HTTP_200_OK)
 
 
 class ProjectExternalSourceListView(APIView):

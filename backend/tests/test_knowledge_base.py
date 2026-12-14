@@ -197,6 +197,107 @@ def test_cloudflare_provider_parses_1024_dim_batch_and_validates_errors():
     assert attempts["count"] == 4
 
 
+def test_cloudflare_provider_char_budget_batching_half_split_and_400_detail():
+    import json
+
+    batch_sizes_seen: list[int] = []
+
+    def char_budget_handler(request: httpx.Request) -> httpx.Response:
+        texts = json.loads(request.read())["text"]
+        batch_sizes_seen.append(len(texts))
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "result": {
+                    "data": [_make_deterministic_dense(float(ord(t[0]))) for t in texts],
+                },
+            },
+        )
+
+    # 3 items of 300 chars each with max_batch_chars=650 must split into [2 items, 1 item]
+    char_provider = CloudflareBgeM3Provider(
+        account_id="acct-123",
+        api_key="good-key",
+        batch_size=40,
+        max_batch_chars=650,
+        http_client=httpx.Client(transport=httpx.MockTransport(char_budget_handler)),
+    )
+    items = ["A" * 300, "B" * 300, "C" * 300]
+    vecs = char_provider.embed_texts(items)
+    assert batch_sizes_seen == [2, 1]
+    assert [v[0] for v in vecs] == [float(ord("A")), float(ord("B")), float(ord("C"))]
+
+    # HTTP 400 code 8007 (Max context reached) automatically splits batch in half until it fits
+    seen_calls: list[int] = []
+
+    def context_split_handler(request: httpx.Request) -> httpx.Response:
+        texts = json.loads(request.read())["text"]
+        seen_calls.append(len(texts))
+        if len(texts) > 2:
+            return httpx.Response(
+                400,
+                json={
+                    "success": False,
+                    "errors": [
+                        {
+                            "code": 8007,
+                            "message": "AiError: Max context reached 66100 tokens but model supports only 60000",
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "success": True,
+                "result": {
+                    "data": [_make_deterministic_dense(float(ord(t[0]))) for t in texts],
+                },
+            },
+        )
+
+    split_provider = CloudflareBgeM3Provider(
+        account_id="acct-123",
+        api_key="good-key",
+        batch_size=40,
+        max_batch_chars=40000,
+        http_client=httpx.Client(transport=httpx.MockTransport(context_split_handler)),
+    )
+    split_vecs = split_provider.embed_texts(["D", "E", "F", "G"])
+    assert seen_calls == [4, 2, 2]
+    assert [v[0] for v in split_vecs] == [
+        float(ord("D")),
+        float(ord("E")),
+        float(ord("F")),
+        float(ord("G")),
+    ]
+
+    # Single oversized / non-splittable 400 surfaces Cloudflare's actual error detail
+    def single_400_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={
+                "success": False,
+                "errors": [
+                    {
+                        "code": 8007,
+                        "message": "AiError: Max context reached 66100 tokens",
+                    }
+                ],
+            },
+        )
+
+    with pytest.raises(EmbeddingAPIError) as exc_info:
+        CloudflareBgeM3Provider(
+            account_id="acct-123",
+            api_key="good-key",
+            http_client=httpx.Client(transport=httpx.MockTransport(single_400_handler)),
+        ).embed_query("too long")
+    assert "Max context reached 66100 tokens" in str(exc_info.value)
+    assert "8007" in str(exc_info.value)
+
+
 def test_qdrant_service_upsert_dense_sparse_hybrid_update_delete_and_isolation():
     client = _create_in_memory_gridlink_qdrant()
     qdrant = QdrantService(collection_name="gridlink", client=client)

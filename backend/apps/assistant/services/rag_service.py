@@ -242,6 +242,33 @@ def _build_repository_context_text(project) -> str:
                 for c in recent_commits[:5]
             ]
             lines.append(f"  Recent commits: {' ; '.join(commit_summaries)}")
+        recent_prs = meta.get("recent_pull_requests") or []
+        if recent_prs:
+            default_branch_name = (repo.default_branch or "").strip()
+            merged_prs = [p for p in recent_prs if p.get("merged_at")]
+            merged_default = sorted(
+                [
+                    p
+                    for p in merged_prs
+                    if not default_branch_name
+                    or str(p.get("base_branch") or "").strip() == default_branch_name
+                ],
+                key=lambda p: str(p.get("merged_at") or ""),
+                reverse=True,
+            )
+            if merged_default:
+                merged_str = " ; ".join(
+                    f"PR #{p.get('number')} (head `{p.get('head_branch') or ''}` -> base `{p.get('base_branch') or ''}`, merged_at={p.get('merged_at')}, author={p.get('author') or ''}): {p.get('title') or ''}"
+                    for p in merged_default[:5]
+                )
+                lines.append(
+                    f"  Merged pull requests into default branch ({default_branch_name or 'default'}): {merged_str}"
+                )
+            recent_pr_str = " ; ".join(
+                f"PR #{p.get('number')} [{ 'merged' if p.get('merged_at') else p.get('state', '') }] (`{p.get('head_branch') or ''}` -> `{p.get('base_branch') or ''}`, updated={p.get('updated_at') or ''}): {p.get('title') or ''}"
+                for p in recent_prs[:5]
+            )
+            lines.append(f"  Recent pull requests: {recent_pr_str}")
         languages = meta.get("languages") or []
         if languages:
             lang_str = ", ".join(f"{l.get('language')} ({l.get('percentage')}%)" for l in languages[:8])

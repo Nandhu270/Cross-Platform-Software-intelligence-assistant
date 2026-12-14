@@ -347,6 +347,18 @@ def test_project_chat_prompt_includes_repository_commit_date_and_metadata(rag_en
             "forks_count": 7,
             "open_issues_count": 3,
             "primary_language": "Java",
+            "recent_pull_requests": [
+                {
+                    "number": 26618,
+                    "title": "ci: fix the startup check of the rebuild-image pipeline",
+                    "state": "closed",
+                    "author": "alice",
+                    "head_branch": "ci/fix-rebuild-image",
+                    "base_branch": "master",
+                    "merged_at": "2026-12-11T14:41:36Z",
+                    "updated_at": "2026-12-11T14:41:36Z",
+                }
+            ],
         },
     )
     rag_env["state"]["groq_body"] = (
@@ -366,6 +378,8 @@ def test_project_chat_prompt_includes_repository_commit_date_and_metadata(rag_en
     assert "4b9d9476661b0000111122223333444455556666" in prompt_user_content
     assert "2026-12-09T18:30:00+00:00" in prompt_user_content
     assert "Alice Dev" in prompt_user_content
+    assert "ci/fix-rebuild-image" in prompt_user_content
+    assert "PR #26618" in prompt_user_content
 
 
 @pytest.mark.django_db

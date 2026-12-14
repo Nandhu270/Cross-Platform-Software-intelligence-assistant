@@ -10,6 +10,7 @@ const ACTIVE_ORG_STORAGE_KEY = 'gridlink.activeOrganizationId';
 export function OrganizationProvider({ children }) {
   const { isAuthenticated } = useAuth();
   const [organizations, setOrganizations] = useState([]);
+  const [archivedOrganizations, setArchivedOrganizations] = useState([]);
   const [activeOrgId, setActiveOrgId] = useState(() => {
     try {
       return window.sessionStorage.getItem(ACTIVE_ORG_STORAGE_KEY) || '';
@@ -36,6 +37,7 @@ export function OrganizationProvider({ children }) {
   const refreshOrganizations = useCallback(async () => {
     if (!isAuthenticated) {
       setOrganizations([]);
+      setArchivedOrganizations([]);
       persistActiveOrgId('');
       return [];
     }
@@ -43,8 +45,14 @@ export function OrganizationProvider({ children }) {
     setIsLoadingOrgs(true);
     setOrgError('');
     try {
-      const list = await organizationApi.list();
+      const [list, archivedList] = await Promise.all([
+        organizationApi.list(),
+        typeof organizationApi.listArchived === 'function'
+          ? organizationApi.listArchived().catch(() => [])
+          : Promise.resolve([]),
+      ]);
       setOrganizations(list);
+      setArchivedOrganizations(archivedList || []);
       setActiveOrgId((currentId) => {
         const stillValid = list.some((org) => org.id === currentId);
         const resolvedId = stillValid ? currentId : list[0]?.id || '';
@@ -73,6 +81,7 @@ export function OrganizationProvider({ children }) {
       refreshOrganizations();
     } else {
       setOrganizations([]);
+      setArchivedOrganizations([]);
       persistActiveOrgId('');
       setOrgError('');
     }
@@ -113,18 +122,41 @@ export function OrganizationProvider({ children }) {
   const archiveOrganization = useCallback(
     async (orgId) => {
       await organizationApi.archive(orgId);
+      const archivedOrg = organizations.find((org) => org.id === orgId);
       setOrganizations((prev) => {
         const remaining = prev.filter((org) => org.id !== orgId);
         persistActiveOrgId(remaining[0]?.id || '');
         return remaining;
       });
+      if (archivedOrg) {
+        setArchivedOrganizations((prev) => [
+          { ...archivedOrg, is_archived: true },
+          ...prev.filter((org) => org.id !== orgId),
+        ]);
+      } else {
+        refreshOrganizations();
+      }
     },
-    [persistActiveOrgId]
+    [organizations, persistActiveOrgId, refreshOrganizations]
+  );
+
+  const unarchiveOrganization = useCallback(
+    async (orgId) => {
+      const restored = await organizationApi.unarchive(orgId);
+      setArchivedOrganizations((prev) => prev.filter((org) => org.id !== orgId));
+      setOrganizations((prev) => [...prev.filter((org) => org.id !== orgId), restored]);
+      if (!activeOrgId) {
+        persistActiveOrgId(restored.id);
+      }
+      return restored;
+    },
+    [activeOrgId, persistActiveOrgId]
   );
 
   const value = useMemo(
     () => ({
       organizations,
+      archivedOrganizations,
       activeOrganization,
       activeRole: activeOrganization?.current_user_role || null,
       isLoadingOrgs,
@@ -134,9 +166,11 @@ export function OrganizationProvider({ children }) {
       createOrganization,
       updateOrganization,
       archiveOrganization,
+      unarchiveOrganization,
     }),
     [
       organizations,
+      archivedOrganizations,
       activeOrganization,
       isLoadingOrgs,
       orgError,
@@ -145,6 +179,7 @@ export function OrganizationProvider({ children }) {
       createOrganization,
       updateOrganization,
       archiveOrganization,
+      unarchiveOrganization,
     ]
   );
 

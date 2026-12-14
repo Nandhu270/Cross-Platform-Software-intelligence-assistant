@@ -220,7 +220,12 @@ def test_repository_indexing_pipeline_filtering_idempotency_deletion_and_recover
     assert status_resp.json()["failed_count"] >= 1
     assert status_resp.json()["indexed_count"] == 0
 
-    # 2. Failure recovery: provider recovers -> re-running index succeeds in batches of 2
+    # 2. Failure recovery: provider recovers -> re-running index succeeds in batches of 2 and clears failed status
+    from apps.ingestion.models import ConnectionStatus, Repository
+
+    Repository.objects.filter(pk=repo_id).update(
+        connection_status=ConnectionStatus.FAILED, last_error="Previous error"
+    )
     fail_state["fail_cf"] = False
     ok_resp = owner_api.post(f"/api/knowledge-base/repositories/{repo_id}/index/")
     assert ok_resp.status_code == 200
@@ -228,6 +233,9 @@ def test_repository_indexing_pipeline_filtering_idempotency_deletion_and_recover
     assert body["indexed_count"] == 3
     assert body["failed_count"] == 0
     assert batch_sizes_seen == [2, 1]
+    refreshed_repo = Repository.objects.get(pk=repo_id)
+    assert refreshed_repo.connection_status == ConnectionStatus.SYNCED
+    assert refreshed_repo.last_error == ""
 
     # Every indexed entry traces back to source document and file location
     for entry in body["entries"]:
@@ -236,11 +244,15 @@ def test_repository_indexing_pipeline_filtering_idempotency_deletion_and_recover
         assert entry["source_location"]["file_path"] in {"src/auth.py", "README.md"}
         assert entry["source_location"]["source_commit_sha"] == "sha-100"
 
-    # 3. Duplicate / idempotent re-run skips unchanged chunks
+    # 3. Duplicate / idempotent re-run skips unchanged chunks and index-status aggregates multi-chunk counts accurately
     rerun_resp = owner_api.post(f"/api/knowledge-base/repositories/{repo_id}/index/")
     assert rerun_resp.status_code == 200
     assert rerun_resp.json()["indexed_count"] == 0
     assert rerun_resp.json()["skipped_count"] == 3
+    agg_status = owner_api.get(f"/api/knowledge-base/repositories/{repo_id}/index-status/")
+    assert agg_status.status_code == 200
+    assert agg_status.json()["indexed_count"] == 3
+    assert agg_status.json()["total_entries"] == 3
 
     # 4. Metadata filtering & RBAC on search
     viewer_api = APIClient()
@@ -363,7 +375,16 @@ def test_streamlined_github_connect_chunks_in_memory_and_indexes_to_qdrant_witho
     # Already parsed, chunked, AND indexed in Qdrant in one step
     status_resp = api.get(f"/api/knowledge-base/repositories/{repo_id}/index-status/")
     assert status_resp.status_code == 200
-    assert status_resp.json()["indexed_count"] >= 1
+    status_body = status_resp.json()
+    assert status_body["total_entries"] >= 1
+    assert status_body["indexed_count"] == status_body["total_entries"]
+    assert "entries" not in status_body
+    assert "on_demand_count" in status_body
+    full_status_resp = api.get(
+        f"/api/knowledge-base/repositories/{repo_id}/index-status/?include_entries=true"
+    )
+    assert full_status_resp.status_code == 200
+    assert len(full_status_resp.json()["entries"]) == status_body["total_entries"]
     assert VectorIndexEntry.objects.filter(repository_id=repo_id, indexing_status=IndexingStatus.INDEXED).exists()
 
     # Slim Qdrant payload check: full chunk 'content' is NOT duplicated in Qdrant points
@@ -532,3 +553,105 @@ def test_two_tier_on_demand_lru_eviction_keeps_core_pinned_and_retains_mysql_tex
     assert evict_res["evicted_vectors"] == 1
     assert VectorIndexEntry.objects.get(chunk_id="od-c-1").indexing_status == IndexingStatus.EVICTED
     assert VectorIndexEntry.objects.get(chunk_id="core-c1").indexing_status == IndexingStatus.INDEXED
+
+
+@pytest.mark.django_db
+def test_chunk_repository_documents_preserves_external_source_chunks_and_heals_missing(
+    monkeypatch, settings, tmp_path
+):
+    from apps.ingestion.models import Repository, RepositoryProvider
+    from apps.knowledge_base.models import (
+        DocumentChunk,
+        ExternalSourceDocument,
+        ExternalSourceType,
+        IndexingStatus,
+        VectorIndexEntry,
+    )
+    from apps.knowledge_base.services.chunking_service import chunk_repository_documents
+    from apps.knowledge_base.services.indexing_service import index_repository_chunks
+    from apps.knowledge_base.services.multi_source_service import ingest_external_source
+    from apps.organizations.models import Membership, Organization, OrganizationRole
+    from apps.projects.models import Project
+
+    settings.LOCAL_STORAGE_ROOT = tmp_path
+    settings.INGESTION_STORE_RAW_FILES = False
+
+    user = User.objects.create_user(email="extpreserve@example.com", password="Password123!")
+    org = Organization.objects.create(name="Ext Org", slug="ext-org", owner=user)
+    Membership.objects.create(organization=org, user=user, role=OrganizationRole.OWNER)
+    project = Project.objects.create(organization=org, name="Ext Proj", created_by=user)
+    repo = Repository.objects.create(
+        project=project,
+        provider=RepositoryProvider.GITHUB,
+        repository_url="https://github.com/acme/ext",
+        repository_identifier="acme/ext",
+        default_branch="main",
+    )
+
+    pr_payload = {
+        "source_type": "pull_request",
+        "title": "PR #55: Merge auth branch",
+        "fields": {
+            "pr_id": "55",
+            "pr_number": 55,
+            "state": "closed",
+            "author": "alice",
+            "head_branch": "feat/auth-fix",
+            "base_branch": "main",
+            "merged_at": "2026-12-12T10:00:00Z",
+            "description": "Merged auth fix into main",
+            "changed_files": [],
+            "review_comments": [],
+        },
+    }
+    res = ingest_external_source(
+        user=user,
+        project_id=project.id,
+        repository_id=repo.id,
+        source_type=ExternalSourceType.PULL_REQUEST,
+        external_id="pr-55",
+        file_path="github/pulls/PR-55.json",
+        title="PR #55: Merge auth branch",
+        raw_bytes=json.dumps(pr_payload).encode("utf-8"),
+        auto_index=False,
+    )
+    assert res["chunks_count"] == 1
+    ext_doc = res["source"]
+
+    # Running chunk_repository_documents must NOT delete external_source chunks
+    chunk_repository_documents(user=user, repository_id=repo.id)
+    assert DocumentChunk.objects.filter(external_source=ext_doc).count() == 1
+
+    # Also if external_source chunks were previously missing, index_repository_chunks heals & indexes them
+    DocumentChunk.objects.filter(external_source=ext_doc).delete()
+    assert DocumentChunk.objects.filter(external_source=ext_doc).count() == 0
+
+    mem_client = QdrantClient(":memory:")
+    qdrant = QdrantService(collection_name="gridlink", client=mem_client)
+    qdrant.ensure_collection(allow_create=True)
+
+    def cf_handler(request: httpx.Request) -> httpx.Response:
+        texts = json.loads(request.read())["text"]
+        return httpx.Response(
+            200, json={"success": True, "result": {"data": [_keyword_dense(t) for t in texts]}}
+        )
+
+    embedder = EmbeddingService(
+        dense_provider=CloudflareBgeM3Provider(
+            account_id="acct",
+            api_key="key",
+            batch_size=10,
+            http_client=httpx.Client(transport=httpx.MockTransport(cf_handler)),
+        )
+    )
+    idx_res = index_repository_chunks(
+        user=user,
+        repository_id=repo.id,
+        embedding_service=embedder,
+        qdrant_service=qdrant,
+    )
+    assert idx_res["indexed_count"] == 1
+    assert DocumentChunk.objects.filter(external_source=ext_doc, document_type="pull_request").count() == 1
+    assert VectorIndexEntry.objects.filter(
+        external_source=ext_doc, indexing_status=IndexingStatus.INDEXED
+    ).exists()

@@ -29,11 +29,19 @@ def _generate_unique_slug(base_value: str, exclude_org_id=None) -> str:
     return candidate
 
 
-def list_user_organizations(user) -> list[dict]:
-    """Return active organizations the authenticated user belongs to with role metadata."""
+def list_user_organizations(
+    user, *, archived_only: bool = False, include_archived: bool = False
+) -> list[dict]:
+    """Return organizations the authenticated user belongs to with role metadata."""
+    filters = {"user": user}
+    if archived_only:
+        filters["organization__is_archived"] = True
+    elif not include_archived:
+        filters["organization__is_archived"] = False
+
     memberships = (
         Membership.objects.select_related("organization", "organization__owner")
-        .filter(user=user, organization__is_archived=False)
+        .filter(**filters)
         .annotate(
             member_count=Count("organization__memberships", distinct=True),
             project_count=Count(
@@ -185,3 +193,37 @@ def archive_organization(*, user, organization_id) -> Organization:
 
     organization.current_user_role = membership.role
     return organization
+
+
+def unarchive_organization(*, user, organization_id) -> Organization:
+    """Restore a previously archived organization and its org-archived projects (Owner only)."""
+    membership = resolve_organization_membership(
+        user=user,
+        organization_id=organization_id,
+        minimum_role=OrganizationRole.OWNER,
+        allow_archived=True,
+    )
+    organization = membership.organization
+    if not organization.is_archived:
+        raise ServiceError(
+            message="Organization is already active.",
+            code="organization_not_archived",
+            status_code=status.HTTP_400_BAD_REQUEST,
+        )
+
+    prev_archived_at = organization.archived_at
+    now = timezone.now()
+    with transaction.atomic():
+        organization.is_archived = False
+        organization.archived_at = None
+        organization.save(update_fields=["is_archived", "archived_at", "updated_at"])
+        if prev_archived_at is not None:
+            organization.projects.filter(
+                is_archived=True, archived_at=prev_archived_at
+            ).update(
+                is_archived=False,
+                archived_at=None,
+                updated_at=now,
+            )
+
+    return get_organization_for_user(user=user, organization_id=organization.pk)

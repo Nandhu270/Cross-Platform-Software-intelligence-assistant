@@ -203,3 +203,17 @@ def test_organization_update_and_safe_archival(create_user):
     assert arch.status_code == 200
     assert Organization.objects.get(pk=org_id).is_archived is True
     assert owner_client.get("/api/organizations/").json()["organizations"] == []
+
+    # Archived organization appears under ?archived=only and can be unarchived by Owner only
+    archived_list = owner_client.get("/api/organizations/?archived=only").json()["organizations"]
+    assert len(archived_list) == 1
+    assert archived_list[0]["id"] == org_id
+    assert archived_list[0]["is_archived"] is True
+
+    assert member_client.post(f"/api/organizations/{org_id}/unarchive/").status_code == 403
+    unarch = owner_client.post(f"/api/organizations/{org_id}/unarchive/")
+    assert unarch.status_code == 200
+    assert unarch.json()["organization"]["is_archived"] is False
+    assert Organization.objects.get(pk=org_id).is_archived is False
+    assert len(owner_client.get("/api/organizations/").json()["organizations"]) == 1
+    assert owner_client.get("/api/organizations/?archived=only").json()["organizations"] == []

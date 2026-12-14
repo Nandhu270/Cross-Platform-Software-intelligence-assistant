@@ -94,6 +94,25 @@ def test_project_crud_and_role_permissions(create_user):
     assert Project.objects.get(pk=project_id).is_archived is True
     assert owner_client.get(f"/api/organizations/{org_id}/projects/").json()["projects"] == []
 
+    # Archived project appears under ?archived=only and can be unarchived by Admin/Owner
+    archived_projects = owner_client.get(
+        f"/api/organizations/{org_id}/projects/?archived=only"
+    ).json()["projects"]
+    assert len(archived_projects) == 1
+    assert archived_projects[0]["id"] == project_id
+    assert archived_projects[0]["is_archived"] is True
+
+    assert member_client.post(f"/api/projects/{project_id}/unarchive/").status_code == 403
+    unarch_resp = owner_client.post(f"/api/projects/{project_id}/unarchive/")
+    assert unarch_resp.status_code == 200
+    assert unarch_resp.json()["project"]["is_archived"] is False
+    assert Project.objects.get(pk=project_id).is_archived is False
+    assert len(owner_client.get(f"/api/organizations/{org_id}/projects/").json()["projects"]) == 1
+    assert (
+        owner_client.get(f"/api/organizations/{org_id}/projects/?archived=only").json()["projects"]
+        == []
+    )
+
 
 @pytest.mark.django_db
 def test_cross_tenant_project_access_blocked(create_user):

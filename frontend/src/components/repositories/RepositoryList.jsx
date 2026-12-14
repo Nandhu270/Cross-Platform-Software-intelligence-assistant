@@ -90,7 +90,7 @@ export function RepositoryList({ repositories, canSync = false, syncingId = '', 
             {repo.github_metadata?.primary_language && (
               <span>Language: {repo.github_metadata.primary_language}</span>
             )}
-            <span>Stored files: {repo.stored_files ?? 0}</span>
+            <span>Files processed: {repo.stored_files ?? 0}</span>
             <span>Skipped files: {repo.skipped_files ?? 0}</span>
             <span>Ignored paths: {repo.ignored_files_count ?? 0}</span>
           </div>

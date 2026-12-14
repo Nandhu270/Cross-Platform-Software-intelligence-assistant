@@ -166,11 +166,10 @@ describe('Phase 3 Repository Connection & Details UI', () => {
 
     expect(await screen.findByText('octocat/Hello-World')).toBeInTheDocument();
     expect(screen.getByText('synced')).toBeInTheDocument();
-    expect(screen.getByText(/stored files: 3/i)).toBeInTheDocument();
+    expect(screen.getByText(/files processed: 3/i)).toBeInTheDocument();
   });
 
-  it('displays repository details, error reporting, file list, and content preview', async () => {
-    const user = userEvent.setup();
+  it('displays repository details and error reporting without loading or storing source files', async () => {
     ingestionApi.getRepository.mockResolvedValue({
       id: 'repo-2',
       project_id: 'proj-1',
@@ -188,28 +187,6 @@ describe('Phase 3 Repository Connection & Details UI', () => {
       skipped_files: 1,
       current_user_role: 'owner',
     });
-    ingestionApi.listRepositoryFiles.mockResolvedValue([
-      {
-        id: 'file-1',
-        file_path: 'src/app.py',
-        detected_language: 'python',
-        file_size: 24,
-        processing_status: 'stored',
-        skip_reason: '',
-      },
-      {
-        id: 'file-2',
-        file_path: 'assets/logo.png',
-        detected_language: 'binary',
-        file_size: 4096,
-        processing_status: 'skipped_binary',
-        skip_reason: 'Binary file extension excluded from text ingestion.',
-      },
-    ]);
-    ingestionApi.getSourceFileContent.mockResolvedValue({
-      file: { id: 'file-1', file_path: 'src/app.py' },
-      content: 'print("hello from repo")',
-    });
     knowledgeBaseApi.getRepositoryIndexStatus.mockResolvedValue({
       indexed_count: 5,
       failed_count: 0,
@@ -221,11 +198,10 @@ describe('Phase 3 Repository Connection & Details UI', () => {
     expect(await screen.findByText('acme/service')).toBeInTheDocument();
     expect(screen.getByText(/VectorDB: 5 indexed/i)).toBeInTheDocument();
     expect(screen.getByText(/last ingestion error: github api rate limit exceeded\./i)).toBeInTheDocument();
-    expect(screen.getByText('src/app.py')).toBeInTheDocument();
-    expect(screen.getByText('assets/logo.png')).toBeInTheDocument();
-
-    await user.click(screen.getByRole('button', { name: /view/i }));
-    expect(await screen.findByText('print("hello from repo")')).toBeInTheDocument();
+    expect(screen.queryByText(/ingested files/i)).not.toBeInTheDocument();
+    expect(screen.queryByText('src/app.py')).not.toBeInTheDocument();
+    expect(ingestionApi.listRepositoryFiles).not.toHaveBeenCalled();
+    expect(ingestionApi.getSourceFileContent).not.toHaveBeenCalled();
   });
 
   it('shows sync progress and Retry Re-sync when stale syncing state has no active worker', async () => {
@@ -271,8 +247,7 @@ describe('Phase 3 Repository Connection & Details UI', () => {
     expect(screen.getByRole('button', { name: /retry re-sync/i })).toBeEnabled();
   });
 
-  it('displays GitHub metadata, commit date, commits, PRs, and issues tabs', async () => {
-    const user = userEvent.setup();
+  it('displays GitHub summary metadata without rendering commits, PRs, issues, branches, or insights tabs', async () => {
     ingestionApi.getRepository.mockResolvedValue({
       id: 'repo-gh-1',
       project_id: 'proj-1',
@@ -350,7 +325,6 @@ describe('Phase 3 Repository Connection & Details UI', () => {
       skipped_files: 2,
       current_user_role: 'owner',
     });
-    ingestionApi.listRepositoryFiles.mockResolvedValue([]);
     knowledgeBaseApi.getRepositoryIndexStatus.mockResolvedValue({
       indexed_count: 120,
       on_demand_count: 15,
@@ -366,21 +340,12 @@ describe('Phase 3 Repository Connection & Details UI', () => {
     expect(screen.getByText(/by alice dev/i)).toBeInTheDocument();
     expect(screen.getByText(/★ 150 · forks 80 · issues 14/i)).toBeInTheDocument();
 
-    await user.click(screen.getByRole('button', { name: /commits \(1\)/i }));
-    expect(await screen.findByText(/view commit/i)).toBeInTheDocument();
-
-    await user.click(screen.getByRole('button', { name: /pull requests \(1\)/i }));
-    expect(await screen.findByText(/#88 speed up tarball ingestion/i)).toBeInTheDocument();
-
-    await user.click(screen.getByRole('button', { name: /issues \(1\)/i }));
-    expect(await screen.findByText(/#99 capture commit timestamp cleanly/i)).toBeInTheDocument();
-
-    await user.click(screen.getByRole('button', { name: /branches \(1\)/i }));
-    expect(await screen.findByText('2.41.0')).toBeInTheDocument();
-
-    await user.click(screen.getByRole('button', { name: /insights & ci/i }));
-    expect(await screen.findByText(/80%/i)).toBeInTheDocument();
-    expect(await screen.findByText(/210 commits/i)).toBeInTheDocument();
-    expect(await screen.findByText(/maven ci/i)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /commits \(/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /pull requests \(/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /issues \(/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /branches \(/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /insights & ci/i })).not.toBeInTheDocument();
+    expect(screen.queryByText(/#88 speed up tarball ingestion/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/maven ci/i)).not.toBeInTheDocument();
   });
 });

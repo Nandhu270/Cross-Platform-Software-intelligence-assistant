@@ -519,6 +519,11 @@ def index_repository_chunks(
         repository_id=repository_id,
         storage=storage,
     )
+    from apps.knowledge_base.services.multi_source_service import (
+        rechunk_missing_repository_external_sources,
+    )
+
+    rechunk_missing_repository_external_sources(repository)
     ext_chunks = list(
         DocumentChunk.objects.filter(
             repository_id=repository_id,
@@ -567,6 +572,13 @@ def index_repository_chunks(
     entries = VectorIndexEntry.objects.filter(
         project=project, repository=repository
     ).order_by("file_path", "chunk_id")
+    failed_count = entries.filter(indexing_status=IndexingStatus.FAILED).count()
+    if failed_count == 0 and repository.connection_status == ConnectionStatus.FAILED:
+        Repository.objects.filter(pk=repository.id).update(
+            connection_status=ConnectionStatus.SYNCED,
+            last_error="",
+            updated_at=timezone.now(),
+        )
     return {
         "repository_id": str(repository.id),
         "project_id": str(project.id),
@@ -574,7 +586,7 @@ def index_repository_chunks(
         "total_chunks": len(chunks),
         "indexed_count": indexed_count,
         "skipped_count": skipped_count,
-        "failed_count": entries.filter(indexing_status=IndexingStatus.FAILED).count(),
+        "failed_count": failed_count,
         "entries": entries,
     }
 
@@ -586,27 +598,30 @@ def get_repository_index_status(*, user, repository_id) -> dict:
         repository_id=repository_id,
         minimum_role=OrganizationRole.VIEWER,
     )
-    entries = VectorIndexEntry.objects.filter(
+    base_qs = VectorIndexEntry.objects.filter(
         project=repository.project, repository=repository
-    ).order_by("file_path", "chunk_id")
+    )
     counts = {
         row["indexing_status"]: row["count"]
-        for row in entries.values("indexing_status").annotate(count=Count("id"))
+        for row in base_qs.order_by()
+        .values("indexing_status")
+        .annotate(count=Count("id"))
     }
+    total_entries = sum(counts.values())
     return {
         "repository_id": str(repository.id),
         "project_id": str(repository.project_id),
         "tenant_id": str(repository.project.organization_id),
-        "total_entries": entries.count(),
+        "total_entries": total_entries,
         "indexed_count": counts.get(IndexingStatus.INDEXED, 0),
         "failed_count": counts.get(IndexingStatus.FAILED, 0),
         "pending_count": counts.get(IndexingStatus.PENDING, 0),
         "evicted_count": counts.get(IndexingStatus.EVICTED, 0),
-        "on_demand_count": entries.filter(
+        "on_demand_count": base_qs.filter(
             cache_tier=CacheTier.ON_DEMAND,
             indexing_status=IndexingStatus.INDEXED,
         ).count(),
-        "entries": entries,
+        "entries": base_qs.order_by("file_path", "chunk_id"),
     }
 
 
@@ -635,16 +650,25 @@ def _run_background_index_worker(*, repository_id, user_id) -> None:
             repository_id=repository_id,
             progress_callback=_on_progress,
         )
+        has_failures = res["failed_count"] > 0
+        failed_suffix = f", {res['failed_count']} failed" if has_failures else ""
         Repository.objects.filter(pk=repository_id).update(
-            last_error="",
+            connection_status=(
+                ConnectionStatus.FAILED if has_failures else ConnectionStatus.SYNCED
+            ),
+            last_error=(
+                f"Vector indexing completed with {res['failed_count']} failed chunks."
+                if has_failures
+                else ""
+            ),
             sync_progress={
-                "stage": "completed",
+                "stage": "failed" if has_failures else "completed",
                 "message": (
                     f"Indexed {res['indexed_count']} chunks to Qdrant "
-                    f"({res['skipped_count']} unchanged skipped)."
+                    f"({res['skipped_count']} unchanged skipped{failed_suffix})."
                 ),
                 "chunks_generated": res["total_chunks"],
-                "chunks_indexed": res["total_chunks"],
+                "chunks_indexed": res["total_chunks"] - res["failed_count"],
                 "chunks_total": res["total_chunks"],
                 "updated_at": timezone.now().isoformat(),
             },

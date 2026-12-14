@@ -15,6 +15,7 @@ from apps.organizations.services.organization_service import (
     create_organization,
     get_organization_for_user,
     list_user_organizations,
+    unarchive_organization,
     update_organization,
 )
 
@@ -25,7 +26,18 @@ class OrganizationListCreateView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        organizations = list_user_organizations(request.user)
+        archived_param = str(
+            request.query_params.get("archived", "")
+        ).strip().lower()
+        include_archived = str(
+            request.query_params.get("include_archived", "")
+        ).strip().lower() in {"1", "true", "yes"}
+        archived_only = archived_param in {"1", "true", "yes", "only"}
+        organizations = list_user_organizations(
+            request.user,
+            archived_only=archived_only,
+            include_archived=include_archived,
+        )
         return Response(
             {"organizations": OrganizationSerializer(organizations, many=True).data},
             status=status.HTTP_200_OK,
@@ -78,5 +90,20 @@ class OrganizationDetailView(APIView):
         archive_organization(user=request.user, organization_id=org_id)
         return Response(
             {"detail": "Organization archived successfully."},
+            status=status.HTTP_200_OK,
+        )
+
+
+class OrganizationUnarchiveView(APIView):
+    """Handle POST /api/organizations/<org_id>/unarchive/."""
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, org_id):
+        organization = unarchive_organization(
+            user=request.user, organization_id=org_id
+        )
+        return Response(
+            {"organization": OrganizationSerializer(organization).data},
             status=status.HTTP_200_OK,
         )

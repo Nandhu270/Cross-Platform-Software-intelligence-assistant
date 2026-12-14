@@ -27,10 +27,12 @@ vi.mock('../api/authApi', () => ({
 vi.mock('../api/organizationApi', () => ({
   organizationApi: {
     list: vi.fn(),
+    listArchived: vi.fn(),
     create: vi.fn(),
     get: vi.fn(),
     update: vi.fn(),
     archive: vi.fn(),
+    unarchive: vi.fn(),
     listMembers: vi.fn(),
     addMember: vi.fn(),
     updateMemberRole: vi.fn(),
@@ -41,10 +43,12 @@ vi.mock('../api/organizationApi', () => ({
 vi.mock('../api/projectApi', () => ({
   projectApi: {
     listByOrganization: vi.fn(),
+    listArchivedByOrganization: vi.fn(),
     create: vi.fn(),
     get: vi.fn(),
     update: vi.fn(),
     archive: vi.fn(),
+    unarchive: vi.fn(),
   },
 }));
 
@@ -73,6 +77,8 @@ describe('Phase 2 Organizations, Switching & Projects UI', () => {
       },
       access: 'access-token',
     });
+    organizationApi.listArchived.mockResolvedValue([]);
+    projectApi.listArchivedByOrganization.mockResolvedValue([]);
     organizationApi.listMembers.mockResolvedValue([
       {
         id: 'mem-1',
@@ -224,5 +230,83 @@ describe('Phase 2 Organizations, Switching & Projects UI', () => {
     });
 
     expect(await screen.findByText('Ingestion Worker')).toBeInTheDocument();
+  });
+
+  it('shows archived organizations and lets owners unarchive them', async () => {
+    const user = userEvent.setup();
+    const archivedOrg = {
+      id: 'org-arch-1',
+      name: 'Legacy Org',
+      slug: 'legacy-org',
+      current_user_role: 'owner',
+      is_archived: true,
+      member_count: 1,
+      project_count: 0,
+    };
+
+    organizationApi.list.mockResolvedValue([]);
+    organizationApi.listArchived.mockResolvedValue([archivedOrg]);
+    organizationApi.unarchive.mockResolvedValue({
+      ...archivedOrg,
+      is_archived: false,
+    });
+
+    renderAuthenticatedApp('/organizations');
+
+    expect(await screen.findByText(/archived organizations \(1\)/i)).toBeInTheDocument();
+    expect(screen.getByText('Legacy Org')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /^unarchive$/i }));
+
+    await waitFor(() => {
+      expect(organizationApi.unarchive).toHaveBeenCalledWith('org-arch-1');
+    });
+    expect(
+      await screen.findByText(/unarchived organization "legacy org"/i)
+    ).toBeInTheDocument();
+  });
+
+  it('shows archived projects and lets owners/admins unarchive them', async () => {
+    const user = userEvent.setup();
+    const ownerOrg = {
+      id: 'org-1',
+      name: 'Alpha Org',
+      slug: 'alpha-org',
+      current_user_role: 'owner',
+      member_count: 1,
+      project_count: 0,
+    };
+    const archivedProject = {
+      id: 'proj-arch-1',
+      organization_id: 'org-1',
+      organization_name: 'Alpha Org',
+      name: 'Retired Service',
+      description: 'Archived microservice',
+      created_by_email: 'alice@example.com',
+      current_user_role: 'owner',
+      is_archived: true,
+    };
+
+    organizationApi.list.mockResolvedValue([ownerOrg]);
+    projectApi.listByOrganization.mockResolvedValue([]);
+    projectApi.listArchivedByOrganization.mockResolvedValue([archivedProject]);
+    projectApi.unarchive.mockResolvedValue({
+      ...archivedProject,
+      is_archived: false,
+    });
+
+    renderAuthenticatedApp('/projects');
+
+    expect(await screen.findByText(/archived projects \(1\)/i)).toBeInTheDocument();
+    expect(screen.getByText('Retired Service')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /^unarchive$/i }));
+
+    await waitFor(() => {
+      expect(projectApi.unarchive).toHaveBeenCalledWith('proj-arch-1');
+    });
+    expect(
+      await screen.findByText(/project "retired service" unarchived/i)
+    ).toBeInTheDocument();
   });
 });

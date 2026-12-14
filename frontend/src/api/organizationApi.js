@@ -6,6 +6,13 @@ export const organizationApi = {
     return response.data.organizations || [];
   },
 
+  async listArchived() {
+    const response = await httpClient.get('/organizations/', {
+      params: { archived: 'only' },
+    });
+    return response.data.organizations || [];
+  },
+
   async create(payload) {
     const response = await httpClient.post('/organizations/', payload);
     return response.data.organization;
@@ -24,6 +31,11 @@ export const organizationApi = {
   async archive(orgId) {
     const response = await httpClient.delete(`/organizations/${orgId}/`);
     return response.data;
+  },
+
+  async unarchive(orgId) {
+    const response = await httpClient.post(`/organizations/${orgId}/unarchive/`);
+    return response.data.organization;
   },
 
   async listMembers(orgId) {

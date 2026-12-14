@@ -10,6 +10,7 @@ import { extractApiError } from '../utils/validators';
 export function OrganizationsPage() {
   const {
     organizations,
+    archivedOrganizations = [],
     activeOrganization,
     activeRole,
     isLoadingOrgs,
@@ -18,11 +19,13 @@ export function OrganizationsPage() {
     createOrganization,
     updateOrganization,
     archiveOrganization,
+    unarchiveOrganization,
   } = useOrganization();
 
   const [statusMessage, setStatusMessage] = useState('');
   const [actionError, setActionError] = useState('');
   const [archiving, setArchiving] = useState(false);
+  const [unarchivingOrgId, setUnarchivingOrgId] = useState(null);
 
   const canEditOrg = activeRole === 'owner' || activeRole === 'admin';
   const canArchiveOrg = activeRole === 'owner';
@@ -57,6 +60,23 @@ export function OrganizationsPage() {
       setActionError(extractApiError(error).message);
     } finally {
       setArchiving(false);
+    }
+  }
+
+  async function handleUnarchive(org) {
+    if (!org || !unarchiveOrganization) {
+      return;
+    }
+    setUnarchivingOrgId(org.id);
+    setActionError('');
+    setStatusMessage('');
+    try {
+      const restored = await unarchiveOrganization(org.id);
+      setStatusMessage(`Unarchived organization "${restored.name}".`);
+    } catch (error) {
+      setActionError(extractApiError(error).message);
+    } finally {
+      setUnarchivingOrgId(null);
     }
   }
 
@@ -177,6 +197,61 @@ export function OrganizationsPage() {
             <MembershipPanel organization={activeOrganization} />
           </div>
         )}
+
+        <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-6 space-y-4">
+          <div>
+            <h2 className="text-lg font-semibold text-white">
+              Archived Organizations ({archivedOrganizations.length})
+            </h2>
+            <p className="text-xs text-slate-400">
+              Restore archived organizations back to active workspaces (Owner only).
+            </p>
+          </div>
+          {archivedOrganizations.length === 0 ? (
+            <p className="text-sm text-slate-400">No archived organizations.</p>
+          ) : (
+            <div className="space-y-3">
+              {archivedOrganizations.map((org) => {
+                const isOwner = org.current_user_role === 'owner';
+                return (
+                  <div
+                    key={org.id}
+                    className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-950/50 p-4"
+                  >
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <span className="text-sm font-semibold text-slate-200">
+                          {org.name}
+                        </span>
+                        <span className="rounded-full border border-amber-500/40 bg-amber-950/40 px-2 py-0.5 text-[10px] font-medium text-amber-200">
+                          Archived
+                        </span>
+                      </div>
+                      <div className="text-xs text-slate-400">
+                        {org.slug} · Role:{' '}
+                        <span className="capitalize">{org.current_user_role}</span>
+                      </div>
+                    </div>
+                    {isOwner ? (
+                      <button
+                        type="button"
+                        onClick={() => handleUnarchive(org)}
+                        disabled={unarchivingOrgId === org.id}
+                        className="rounded-lg border border-emerald-500/40 bg-emerald-950/40 px-3 py-1.5 text-xs font-semibold text-emerald-200 hover:bg-emerald-900/50 disabled:opacity-60 transition"
+                      >
+                        {unarchivingOrgId === org.id ? 'Unarchiving...' : 'Unarchive'}
+                      </button>
+                    ) : (
+                      <span className="text-xs text-slate-500">
+                        Owner role required to unarchive
+                      </span>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
       </div>
     </AppLayout>
   );

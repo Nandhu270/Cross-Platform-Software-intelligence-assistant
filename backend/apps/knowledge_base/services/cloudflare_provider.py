@@ -65,8 +65,9 @@ class CloudflareBgeM3Provider(EmbeddingProvider):
         api_key: str,
         model: str = "@cf/baai/bge-m3",
         dimensions: int = 1024,
-        batch_size: int = 100,
+        batch_size: int = 40,
         max_batch_size: int = 100,
+        max_batch_chars: int = 40000,
         max_input_chars: int = 32000,
         concurrency: int = 4,
         max_retries: int = 0,
@@ -81,6 +82,7 @@ class CloudflareBgeM3Provider(EmbeddingProvider):
         self.dimensions = dimensions
         self.max_batch_size = max(1, max_batch_size)
         self.batch_size = min(max(1, batch_size), self.max_batch_size)
+        self.max_batch_chars = max(512, int(max_batch_chars))
         self.max_input_chars = max(256, max_input_chars)
         self.concurrency = max(1, int(concurrency))
         self.max_retries = max(0, int(max_retries))
@@ -137,10 +139,7 @@ class CloudflareBgeM3Provider(EmbeddingProvider):
                 )
             cleaned.append(item)
 
-        batches = [
-            cleaned[start : start + self.batch_size]
-            for start in range(0, len(cleaned), self.batch_size)
-        ]
+        batches = self._build_batches(cleaned)
         if len(batches) == 1 or self.concurrency <= 1 or self._external_client is not None:
             all_vectors: list[list[float]] = []
             for batch in batches:
@@ -153,6 +152,82 @@ class CloudflareBgeM3Provider(EmbeddingProvider):
             for batch_vectors in executor.map(self._request_batch, batches):
                 all_vectors.extend(batch_vectors)
         return all_vectors
+
+    def _build_batches(self, texts: list[str]) -> list[list[str]]:
+        """Group texts into batches bounded by both item count and total character budget."""
+        batches: list[list[str]] = []
+        current: list[str] = []
+        current_chars = 0
+
+        for item in texts:
+            item_len = len(item)
+            would_exceed_count = len(current) >= self.batch_size
+            would_exceed_chars = current and (current_chars + item_len > self.max_batch_chars)
+            if would_exceed_count or would_exceed_chars:
+                batches.append(current)
+                current = [item]
+                current_chars = item_len
+            else:
+                current.append(item)
+                current_chars += item_len
+
+        if current:
+            batches.append(current)
+        return batches
+
+    @staticmethod
+    def _extract_error_detail(response: httpx.Response) -> str:
+        """Extract Cloudflare's structured JSON error details or fallback text."""
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+
+        if isinstance(body, dict):
+            errors = body.get("errors")
+            if isinstance(errors, list) and errors:
+                parts: list[str] = []
+                for err in errors[:3]:
+                    if isinstance(err, dict):
+                        msg = str(err.get("message") or "").strip()
+                        code = err.get("code")
+                        if msg and code is not None:
+                            parts.append(f"{msg} (code {code})")
+                        elif msg:
+                            parts.append(msg)
+                    elif err:
+                        parts.append(str(err))
+                if parts:
+                    return "; ".join(parts)
+            for key in ("message", "error"):
+                val = body.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+
+        raw_text = (response.text or "").strip()
+        return raw_text[:400] if raw_text else ""
+
+    @staticmethod
+    def _is_context_limit_error(status_code: int, detail: str) -> bool:
+        """Return True when HTTP 400/413 indicates batch token/context size overflow."""
+        if status_code == 413:
+            return True
+        if status_code != 400:
+            return False
+        lowered = detail.lower()
+        return any(
+            token in lowered
+            for token in (
+                "8007",
+                "max context",
+                "context",
+                "token",
+                "length",
+                "too large",
+                "payload",
+                "exceeded",
+            )
+        )
 
     def _request_batch(self, batch: list[str]) -> list[list[float]]:
         url = self._endpoint()
@@ -184,16 +259,25 @@ class CloudflareBgeM3Provider(EmbeddingProvider):
         assert response is not None
 
         if response.status_code in {401, 403}:
+            detail = self._extract_error_detail(response)
             raise EmbeddingAuthError(
-                "Cloudflare Workers AI rejected the configured API credentials."
+                f"Cloudflare Workers AI rejected the configured API credentials"
+                f"{f': {detail}' if detail else '.'}"
             )
         if response.status_code == 429:
+            detail = self._extract_error_detail(response)
             raise EmbeddingRateLimitError(
-                "Cloudflare Workers AI rate limit exceeded."
+                f"Cloudflare Workers AI rate limit exceeded"
+                f"{f': {detail}' if detail else '.'}"
             )
         if response.status_code >= 400:
+            detail = self._extract_error_detail(response)
+            if len(batch) > 1 and self._is_context_limit_error(response.status_code, detail):
+                mid = len(batch) // 2
+                return self._request_batch(batch[:mid]) + self._request_batch(batch[mid:])
             raise EmbeddingAPIError(
-                f"Cloudflare Workers AI returned HTTP {response.status_code}."
+                f"Cloudflare Workers AI returned HTTP {response.status_code}"
+                f"{f': {detail}' if detail else '.'}"
             )
 
         try:

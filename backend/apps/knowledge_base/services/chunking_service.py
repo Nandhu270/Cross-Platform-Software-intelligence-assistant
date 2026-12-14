@@ -241,8 +241,11 @@ def chunk_repository_documents(
             all_persisted_chunks.extend(persisted)
             tracker.items_processed += len(persisted)
 
-        # Remove chunks belonging to parsed documents that were removed from the repository.
-        DocumentChunk.objects.filter(repository=repository).exclude(
+        # Remove stale chunks from removed repository files without deleting external source chunks (PRs, commits, issues).
+        DocumentChunk.objects.filter(
+            repository=repository,
+            external_source__isnull=True,
+        ).exclude(
             chunk_id__in=active_chunk_ids
         ).delete()
 

@@ -7,7 +7,7 @@ from typing import Callable
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
-from django.db import close_old_connections
+from django.db import close_old_connections, transaction
 from django.db.models import Count, Q
 from django.utils import timezone
 from rest_framework import status
@@ -750,6 +750,14 @@ def _ingest_repo_entry(
             canonical_chunks=chunks,
             config=chunk_config,
         )
+        # Purge any raw extracted text from parsed_payload once chunks are persisted cleanly.
+        if "extracted_text" in (parse_result.source_metadata or {}):
+            cleaned_payload = dict(parsed_doc.parsed_payload or {})
+            cleaned_meta = dict(cleaned_payload.get("source_metadata") or {})
+            cleaned_meta.pop("extracted_text", None)
+            cleaned_payload["source_metadata"] = cleaned_meta
+            parsed_doc.parsed_payload = cleaned_payload
+            parsed_doc.save(update_fields=["parsed_payload", "updated_at"])
         state["chunks_generated"] += len(chunks)
     return True
 
@@ -977,6 +985,9 @@ def _sync_repository_snapshot_inner(
                     storage_backend.delete(stale_obj.storage_key)
                 stale_obj.delete()
 
+            if not store_raw_files:
+                storage_backend.delete_prefix(f"repositories/{repository.id}")
+
             repository.repository_url = meta.html_url
             repository.repository_identifier = meta.identifier
             repository.default_branch = meta.default_branch
@@ -1133,13 +1144,14 @@ def _upsert_skipped_file(
 def delete_repository(
     *, user, repository_id, storage: StorageBackend | None = None
 ) -> None:
-    """Remove a repository, delete its stored files, clean Qdrant vectors, and audit."""
+    """Remove a repository, delete its stored files, AI assistant chats, Qdrant vectors, and audit."""
     repository = get_repository_for_user(
         user=user,
         repository_id=repository_id,
         minimum_role=OrganizationRole.ADMIN,
     )
-    from apps.knowledge_base.models import VectorIndexEntry
+    from apps.assistant.models import Conversation
+    from apps.knowledge_base.models import ExternalSourceDocument, VectorIndexEntry
     from apps.knowledge_base.services.qdrant_service import get_qdrant_service
 
     project = repository.project
@@ -1159,7 +1171,13 @@ def delete_repository(
     storage_backend.delete_prefix(f"repositories/{repository.id}")
     repo_id_str = str(repository.id)
     repo_ident = repository.repository_identifier
-    repository.delete()
+    with transaction.atomic():
+        _, deleted_conv_map = Conversation.objects.filter(project=project).delete()
+        conversations_deleted = deleted_conv_map.get(Conversation._meta.label, 0)
+        ExternalSourceDocument.objects.filter(
+            project=project, repository=repository
+        ).delete()
+        repository.delete()
     record_audit_event(
         action="repo.deleted",
         outcome=AuditOutcome.SUCCESS,
@@ -1168,7 +1186,11 @@ def delete_repository(
         project=project,
         resource_type="repository",
         resource_id=repo_id_str,
-        details={"repository_identifier": repo_ident, "vectors_deleted": len(chunk_ids)},
+        details={
+            "repository_identifier": repo_ident,
+            "vectors_deleted": len(chunk_ids),
+            "conversations_deleted": conversations_deleted,
+        },
     )
 
 
@@ -1237,20 +1259,8 @@ def get_source_file_content(
                 status_code=status.HTTP_404_NOT_FOUND,
             ) from exc
 
-    # Zero-disk mode: reconstruct text cleanly from persisted/indexed chunks.
-    from apps.ingestion.services.github_context_service import (
-        apply_branch_head_metadata,
-        sync_github_engineering_context,
+    raise ServiceError(
+        message="Source file contents are processed in memory and not stored.",
+        code="source_file_not_stored",
+        status_code=status.HTTP_404_NOT_FOUND,
     )
-    from apps.knowledge_base.models import DocumentChunk
-
-    chunks = list(
-        DocumentChunk.objects.filter(
-            repository=repository, file_path=source_file.file_path
-        ).order_by("start_line", "end_line")
-    )
-    if chunks:
-        reconstructed = "\n".join(c.content for c in chunks if c.content)
-        return source_file, reconstructed
-
-    return source_file, ""

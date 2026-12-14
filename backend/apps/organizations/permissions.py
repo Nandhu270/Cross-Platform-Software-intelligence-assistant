@@ -11,10 +11,14 @@ def resolve_organization_membership(
     user,
     organization_id,
     minimum_role: str = OrganizationRole.VIEWER,
+    allow_archived: bool = False,
 ) -> Membership:
-    """Resolve active organization membership and verify minimum RBAC role."""
+    """Resolve organization membership and verify minimum RBAC role."""
+    lookup = {"pk": organization_id}
+    if not allow_archived:
+        lookup["is_archived"] = False
     try:
-        organization = Organization.objects.get(pk=organization_id, is_archived=False)
+        organization = Organization.objects.get(**lookup)
     except Organization.DoesNotExist as exc:
         raise ServiceError(
             message="Organization not found.",

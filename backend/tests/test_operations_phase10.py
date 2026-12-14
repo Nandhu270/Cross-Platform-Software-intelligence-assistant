@@ -203,10 +203,31 @@ def test_phase10_audit_logs_pipeline_runs_incremental_skip_and_monitoring(
         {r["stage"] for r in runs}
     )
 
-    # Disconnecting repository cleans up Qdrant vectors & writes repo.deleted audit log
+    # Seed project AI assistant chat + repo-linked external source before disconnect
+    from apps.assistant.models import ChatMessage, Conversation
+    from apps.knowledge_base.models import ExternalSourceDocument, ExternalSourceType
+
+    conv = Conversation.objects.create(project=project, user=owner, title="Repo chat")
+    ChatMessage.objects.create(conversation=conv, role="user", content="Explain auth")
+    ext_doc = ExternalSourceDocument.objects.create(
+        project=project,
+        repository_id=repo_id,
+        source_type=ExternalSourceType.COMMIT,
+        external_id="commit:abc",
+        title="Commit abc",
+        file_path="commits/abc",
+        language="text",
+        document_type="commit",
+        content_hash="abc123",
+    )
+
+    # Disconnecting repository cleans up Qdrant vectors, AI assistant chat data, external source docs, & writes audit log
     del_repo = owner_api.delete(f"/api/repositories/{repo_id}/")
     assert del_repo.status_code == 200
     assert AuditLog.objects.filter(action="repo.deleted", project=project).exists()
+    assert not Conversation.objects.filter(project=project).exists()
+    assert not ChatMessage.objects.filter(conversation_id=conv.id).exists()
+    assert not ExternalSourceDocument.objects.filter(pk=ext_doc.id).exists()
 
     # Failure tracking: simulate embedding outage and confirm FAILED PipelineRun persists
     failing_embedder = EmbeddingService(

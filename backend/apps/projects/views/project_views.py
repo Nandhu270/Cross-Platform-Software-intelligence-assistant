@@ -15,6 +15,7 @@ from apps.projects.services.project_service import (
     create_project,
     get_project_for_user,
     list_organization_projects,
+    unarchive_project,
     update_project,
 )
 
@@ -25,8 +26,18 @@ class OrganizationProjectListCreateView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request, org_id):
+        archived_param = str(
+            request.query_params.get("archived", "")
+        ).strip().lower()
+        include_archived = str(
+            request.query_params.get("include_archived", "")
+        ).strip().lower() in {"1", "true", "yes"}
+        archived_only = archived_param in {"1", "true", "yes", "only"}
         projects = list_organization_projects(
-            user=request.user, organization_id=org_id
+            user=request.user,
+            organization_id=org_id,
+            archived_only=archived_only,
+            include_archived=include_archived,
         )
         return Response(
             {"projects": ProjectSerializer(projects, many=True).data},
@@ -88,5 +99,22 @@ class ProjectDetailView(APIView):
         )
         return Response(
             {"detail": "Project archived successfully."},
+            status=status.HTTP_200_OK,
+        )
+
+
+class ProjectUnarchiveView(APIView):
+    """Handle POST /api/projects/<project_id>/unarchive/ and nested org route."""
+
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, project_id, org_id=None):
+        project = unarchive_project(
+            user=request.user,
+            project_id=project_id,
+            organization_id=org_id,
+        )
+        return Response(
+            {"project": ProjectSerializer(project).data},
             status=status.HTTP_200_OK,
         )
