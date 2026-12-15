@@ -3,7 +3,7 @@
 import re
 from dataclasses import dataclass, field
 
-_CITATION_PATTERN = re.compile(r"\[C(\d+)\]")
+_CITATION_PATTERN = re.compile(r"[\[【]C(\d+)[\]】]")
 
 
 @dataclass(frozen=True)
@@ -107,17 +107,24 @@ def deduplicate_retrieved_chunks(
         start_line = int(payload.get("start_line") or 0)
         end_line = int(payload.get("end_line") or 0)
         content_hash = str(payload.get("content_hash") or "").strip()
+        doc_type = str(payload.get("document_type") or "").strip().lower()
+        is_record_type = doc_type in {"pull_request", "commit", "jira_issue", "github_issue"}
 
         if chunk_id and chunk_id in seen_chunk_ids:
             continue
-        if file_path and start_line > 0 and (file_path, start_line, end_line) in seen_spans:
+        if (
+            not is_record_type
+            and file_path
+            and start_line > 0
+            and (file_path, start_line, end_line) in seen_spans
+        ):
             continue
         if content_hash and content_hash in seen_hashes:
             continue
 
         if chunk_id:
             seen_chunk_ids.add(chunk_id)
-        if file_path and start_line > 0:
+        if not is_record_type and file_path and start_line > 0:
             seen_spans.add((file_path, start_line, end_line))
         if content_hash:
             seen_hashes.add(content_hash)
@@ -132,7 +139,7 @@ def deduplicate_retrieved_chunks(
 def construct_grounded_context(
     chunks: list[dict],
     *,
-    max_context_chars: int = 24000,
+    max_context_chars: int = 11000,
 ) -> GroundedContext:
     """Format retrieved chunks with explicit [C1] tags and source provenance."""
     if not chunks:
@@ -201,7 +208,11 @@ def construct_grounded_context(
             header_parts.append(f"url={source_url}")
 
         block = f"{' | '.join(header_parts)}\n```{language}\n{content}\n```"
-        if blocks and used_chars + len(block) > max_context_chars:
+        if not blocks and len(block) > max_context_chars:
+            allowed_content = max(200, max_context_chars - (len(block) - len(content)) - 20)
+            content = f"{content[:allowed_content]}\n... [truncated]"
+            block = f"{' | '.join(header_parts)}\n```{language}\n{content}\n```"
+        elif blocks and used_chars + len(block) > max_context_chars:
             truncated = len(chunks) - (idx - 1)
             break
 
@@ -247,6 +258,82 @@ def construct_grounded_context(
         evidences=evidences,
         truncated_count=truncated,
     )
+
+
+def build_github_citation_url(
+    citation: dict,
+    repository_url: str,
+    *,
+    default_branch: str = "",
+) -> str:
+    """Resolve a direct GitHub link for a code file span, PR, issue, commit, or repo doc."""
+    existing = str(citation.get("source_url") or citation.get("github_url") or "").strip()
+    if existing.startswith(("http://", "https://")):
+        return existing
+
+    base_url = (repository_url or "").strip().rstrip("/")
+    if not base_url.startswith(("http://", "https://")) or "github.com" not in base_url.lower():
+        return ""
+
+    file_path = str(citation.get("file_path") or "").strip().lstrip("/")
+    if not file_path:
+        return base_url
+
+    if file_path.startswith("github/"):
+        if pr_match := re.search(r"PR-(\d+)", file_path, re.IGNORECASE):
+            return f"{base_url}/pull/{pr_match.group(1)}"
+        if issue_match := re.search(r"ISSUE-(\d+)", file_path, re.IGNORECASE):
+            return f"{base_url}/issues/{issue_match.group(1)}"
+        sha = str(citation.get("commit_sha") or citation.get("source_commit_sha") or "").strip()
+        if "commits/" in file_path and sha:
+            return f"{base_url}/commit/{sha}"
+        return base_url
+
+    ref = (
+        str(citation.get("source_commit_sha") or "").strip()
+        or str(default_branch or "").strip()
+        or "HEAD"
+    )
+    start_line = int(citation.get("start_line") or 0)
+    end_line = int(citation.get("end_line") or 0)
+    anchor = ""
+    if start_line > 0 and end_line > start_line:
+        anchor = f"#L{start_line}-L{end_line}"
+    elif start_line > 0:
+        anchor = f"#L{start_line}"
+
+    return f"{base_url}/blob/{ref}/{file_path}{anchor}"
+
+
+def enrich_citations_with_github_urls(
+    citations: list[dict],
+    repo_map: dict[str, tuple[str, str]],
+) -> list[dict]:
+    """Attach `github_url` (and backfill `source_url` if empty) to citation dicts."""
+    if not citations:
+        return []
+    fallback_repo = next(iter(repo_map.values())) if len(repo_map) == 1 else None
+    enriched: list[dict] = []
+    for item in citations:
+        if not isinstance(item, dict):
+            continue
+        copy_item = dict(item)
+        repo_id = str(copy_item.get("repository_id") or "").strip()
+        repo_info = repo_map.get(repo_id) or fallback_repo
+        if repo_info:
+            resolved_url = build_github_citation_url(
+                copy_item,
+                repo_info[0],
+                default_branch=repo_info[1],
+            )
+            if resolved_url:
+                copy_item["github_url"] = resolved_url
+                if not copy_item.get("source_url"):
+                    copy_item["source_url"] = resolved_url
+        elif copy_item.get("source_url"):
+            copy_item["github_url"] = copy_item["source_url"]
+        enriched.append(copy_item)
+    return enriched
 
 
 def extract_referenced_citations(

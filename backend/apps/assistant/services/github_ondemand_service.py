@@ -7,6 +7,7 @@ import re
 
 from django.conf import settings
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from apps.ingestion.models import Repository, RepositoryProvider
@@ -52,6 +53,26 @@ _BRANCH_RE = re.compile(
 _FILE_PATH_RE = re.compile(
     r"\b([A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)+\.[A-Za-z0-9]{1,8})\b"
 )
+_GITHUB_BLOB_URL_RE = re.compile(
+    r"https?://github\.com/[^/\s]+/[^/\s]+/blob/[^/\s]+/([^\s#?]+)",
+    re.IGNORECASE,
+)
+_GITHUB_PR_URL_RE = re.compile(
+    r"https?://github\.com/[^/\s]+/[^/\s]+/pull/(\d{1,7})\b",
+    re.IGNORECASE,
+)
+_GITHUB_ISSUE_URL_RE = re.compile(
+    r"https?://github\.com/[^/\s]+/[^/\s]+/issues/(\d{1,7})\b",
+    re.IGNORECASE,
+)
+_GITHUB_COMMIT_URL_RE = re.compile(
+    r"https?://github\.com/[^/\s]+/[^/\s]+/commit/([0-9a-f]{7,40})\b",
+    re.IGNORECASE,
+)
+_BARE_FILENAME_RE = re.compile(
+    r"(?<![/.\w\-])([A-Za-z0-9_.\-]+\.(?:py|js|jsx|ts|tsx|java|kt|kts|cpp|cc|cxx|hpp|h|c|cs|go|rs|rb|php|swift|scala|sql|sh|bash|yaml|yml|json|xml|md|txt|html|css|scss|gradle|toml|ini|cfg|properties|proto|graphql))\b",
+    re.IGNORECASE,
+)
 
 
 def _default_github_client(access_token: str | None) -> GitHubClient:
@@ -64,43 +85,110 @@ def _default_github_client(access_token: str | None) -> GitHubClient:
 
 def _extract_intents(question: str) -> dict:
     q = question or ""
-    pr_numbers = [int(m) for m in _PR_RE.findall(q)]
-    issue_numbers = [int(m) for m in _ISSUE_RE.findall(q)]
+    pr_numbers = [int(m) for m in _PR_RE.findall(q)] + [int(m) for m in _GITHUB_PR_URL_RE.findall(q)]
+    issue_numbers = [int(m) for m in _ISSUE_RE.findall(q)] + [int(m) for m in _GITHUB_ISSUE_URL_RE.findall(q)]
     shas = [
         m for m in _SHA_RE.findall(q)
         if not m.isdigit()  # Avoid treating ordinary integers as commit SHAs
-    ]
+    ] + list(_GITHUB_COMMIT_URL_RE.findall(q))
     branches: list[str] = []
     for g1, g2 in _BRANCH_RE.findall(q):
         val = (g1 or g2 or "").strip()
         if val and val.lower() not in {"is", "the", "a", "an", "for", "of", "and"}:
             branches.append(val)
 
-    file_paths = [
-        p for p in _FILE_PATH_RE.findall(q)
+    blob_paths = [p.strip("/") for p in _GITHUB_BLOB_URL_RE.findall(q) if p.strip("/")]
+    q_without_urls = re.sub(r"https?://\S+", " ", q)
+    raw_paths = [
+        p for p in _FILE_PATH_RE.findall(q_without_urls)
         if not p.startswith("http") and "://" not in p
+    ]
+    file_paths = list(dict.fromkeys([*blob_paths, *raw_paths]))
+    path_basenames = {p.rsplit("/", 1)[-1].lower() for p in file_paths}
+    bare_filenames = [
+        fn for fn in dict.fromkeys(_BARE_FILENAME_RE.findall(q_without_urls))
+        if fn.lower() not in path_basenames
     ]
     q_lower = q.lower()
     wants_ci = any(k in q_lower for k in ("workflow", "github actions", "ci ", "ci/", "build status", "action run"))
     wants_security = any(k in q_lower for k in ("dependabot", "security alert", "vulnerability", "advisory", "cve"))
     wants_collaborators = any(k in q_lower for k in ("collaborator", "maintainer", "admin access"))
+    wants_contributors = any(
+        k in q_lower
+        for k in (
+            "contributor",
+            "contributors",
+            "contiibutor",
+            "contiibutors",
+            "contributer",
+            "contributers",
+            "contributed",
+            "contributions",
+            "top authors",
+            "top committers",
+        )
+    )
     return {
         "pr_numbers": list(dict.fromkeys(pr_numbers)),
         "issue_numbers": list(dict.fromkeys(issue_numbers)),
         "shas": list(dict.fromkeys(shas)),
         "branches": list(dict.fromkeys(branches)),
-        "file_paths": list(dict.fromkeys(file_paths)),
+        "file_paths": file_paths,
+        "bare_filenames": bare_filenames,
         "wants_ci": wants_ci,
         "wants_security": wants_security,
         "wants_collaborators": wants_collaborators,
+        "wants_contributors": wants_contributors,
     }
+
+
+def _classify_changed_file_priority(file_path: str) -> float:
+    """Rank production code diffs ahead of unit tests, and unit tests ahead of E2E/fixture files."""
+    normalized = "/" + (file_path or "").replace("\\", "/").strip().lstrip("/").lower()
+    basename = normalized.rsplit("/", 1)[-1]
+    if (
+        "autotest" in basename
+        or any(seg in normalized for seg in ("/e2e/", "-e2e/", "/scenarios/", "/fixtures/", "/snapshots/", "/mocks/", "/generator/"))
+        or basename.endswith((".json", ".snap"))
+    ):
+        return 0.945
+    if (
+        any(seg in normalized for seg in ("/test/", "/tests/", "/__tests__/", "/spec/"))
+        or basename.startswith("test_")
+        or any(
+            token in basename
+            for token in ("test.", "_test.", ".test.", ".spec.")
+        )
+    ):
+        return 0.968
+    return 0.985
+
+
+def _score_ondemand_chunk(chunk: DocumentChunk, default_score: float | None = None) -> float:
+    """Rank record overview > production diffs > unit test diffs > E2E/fixtures > comments."""
+    meta = chunk.metadata or {}
+    role = str(meta.get("chunk_role") or "").strip().lower()
+    if role.endswith("_overview"):
+        return 0.995
+    if role.endswith("_diff") or role.endswith("_detail"):
+        changed_file = str(meta.get("changed_file") or chunk.file_path or "")
+        base = _classify_changed_file_priority(changed_file)
+        part_index = int(meta.get("part_index") or 1)
+        part_penalty = min(0.008, max(0, part_index - 1) * 0.001)
+        tiny_penalty = 0.01 if len((chunk.content or "").strip()) < 100 else 0.0
+        return round(base - part_penalty - tiny_penalty, 4)
+    if "comment" in role:
+        if "[bot]" in (chunk.content or "").lower():
+            return 0.89
+        return 0.92
+    return float(default_score if default_score is not None else 0.94)
 
 
 def _chunks_to_rag_hits(
     chunks: list[DocumentChunk],
     *,
     project,
-    score: float = 0.88,
+    score: float | None = None,
 ) -> list[dict]:
     """Serialize persisted DocumentChunk records into RAG-compatible hit dicts and update LRU telemetry."""
     if not chunks:
@@ -120,10 +208,11 @@ def _chunks_to_rag_hits(
             if c.external_source_id
             else (str(c.parsed_document.source_file_id) if c.parsed_document_id else c.chunk_id)
         )
+        hit_score = _score_ondemand_chunk(c, default_score=score)
         out.append(
             {
                 "id": c.chunk_id,
-                "score": score,
+                "score": hit_score,
                 "via_on_demand_github": True,
                 "payload": {
                     "tenant_id": str(project.organization_id),
@@ -147,12 +236,77 @@ def _chunks_to_rag_hits(
                     "timestamp": str(meta.get("timestamp") or meta.get("updated_at") or meta.get("created_at") or ""),
                     "pr_number": str(meta.get("pr_number") or ""),
                     "issue_key": str(meta.get("issue_key") or ""),
-                    "cache_tier": CacheTier.ON_DEMAND,
+                    "content_hash": c.content_hash,
+                    "cache_tier": meta.get("cache_tier") or (CacheTier.ON_DEMAND if c.external_source_id else CacheTier.CORE),
                     "content": c.content,
                 },
             }
         )
     return out
+
+
+def _score_code_file_chunks(
+    chunks: list[DocumentChunk],
+    *,
+    project,
+) -> list[dict]:
+    """Convert ordered chunks of a targeted source file into scored RAG hits (class/module overview first)."""
+    if not chunks:
+        return []
+    hits = _chunks_to_rag_hits(chunks, project=project, score=0.985)
+    for idx, (chunk, hit) in enumerate(zip(chunks, hits)):
+        role = str((chunk.metadata or {}).get("chunk_role") or "").strip().lower()
+        if role in {"parent_context", "module_overview", "class_overview"}:
+            hit["score"] = round(0.996 - min(0.002, idx * 0.0002), 5)
+        elif role == "grouped_declarations":
+            hit["score"] = round(0.992 - min(0.002, idx * 0.0002), 5)
+        else:
+            hit["score"] = round(0.988 - min(0.03, idx * 0.0004), 5)
+    return hits
+
+
+def expand_targeted_file_chunks(project, question: str) -> tuple[list[dict], list[str], set[str]]:
+    """Expand indexed MySQL DocumentChunks when a query explicitly references a file path or filename.
+
+    Returns `(rag_hits, status_notes, matched_targets_lower)`.
+    """
+    intents = _extract_intents(question)
+    targets = [*intents["file_paths"], *intents["bare_filenames"]]
+    if not targets:
+        return [], [], set()
+
+    collected_hits: list[dict] = []
+    notes: list[str] = []
+    matched_targets: set[str] = set()
+
+    for target in targets[:4]:
+        clean_target = target.strip().lstrip("/")
+        if not clean_target:
+            continue
+        qs = (
+            DocumentChunk.objects.filter(project=project)
+            .filter(Q(file_path=clean_target) | Q(file_path__endswith=f"/{clean_target}"))
+            .select_related("parsed_document")
+            .order_by("file_path", "start_line")
+        )
+        distinct_paths = list(qs.values_list("file_path", flat=True).distinct()[:8])
+        if not distinct_paths:
+            continue
+
+        matched_targets.add(clean_target.lower())
+        if len(distinct_paths) == 1:
+            chunks = list(qs.filter(file_path=distinct_paths[0]).order_by("start_line")[:40])
+            collected_hits.extend(_score_code_file_chunks(chunks, project=project))
+        else:
+            for matched_path in distinct_paths[:4]:
+                path_chunks = list(qs.filter(file_path=matched_path).order_by("start_line")[:4])
+                collected_hits.extend(_score_code_file_chunks(path_chunks, project=project))
+            notes.append(
+                f"Multiple files matched `{clean_target}` in this project: {', '.join(distinct_paths[:5])}. "
+                "If the user's question applies to one specific file, ask which path they mean."
+            )
+
+    return collected_hits, notes, matched_targets
 
 
 def _ingest_and_cache_ondemand_code_file(
@@ -327,6 +481,8 @@ def lookup_and_cache_github_evidence(
     existing_vector_hits: list[dict],
     embedding_service: EmbeddingService | None = None,
     qdrant_service: QdrantService | None = None,
+    force_contributors: bool = False,
+    already_matched_file_targets: set[str] | None = None,
 ) -> tuple[list[dict], list[str]]:
     """Fetch unindexed PRs, issues, commits, branches, CI runs, or files on demand from GitHub.
 
@@ -345,16 +501,26 @@ def lookup_and_cache_github_evidence(
         return [], []
 
     intents = _extract_intents(question)
+    wants_contributors = bool(intents["wants_contributors"] or force_contributors)
+    matched_targets = {t.lower() for t in (already_matched_file_targets or set())}
+    missing_file_paths = [
+        p for p in intents["file_paths"] if p.strip().lstrip("/").lower() not in matched_targets
+    ]
+    missing_bare_filenames = [
+        fn for fn in intents["bare_filenames"] if fn.strip().lstrip("/").lower() not in matched_targets
+    ]
     has_targeted_intent = any(
         (
             intents["pr_numbers"],
             intents["issue_numbers"],
             intents["shas"],
             intents["branches"],
-            intents["file_paths"],
+            missing_file_paths,
+            missing_bare_filenames,
             intents["wants_ci"],
             intents["wants_security"],
             intents["wants_collaborators"],
+            wants_contributors,
         )
     )
     low_evidence = len(existing_vector_hits) < 2
@@ -388,9 +554,17 @@ def lookup_and_cache_github_evidence(
                     source_type=ExternalSourceType.PULL_REQUEST,
                     external_id__in=ext_id_candidates,
                 ).first()
-                if cached_doc is not None:
+                stale_truncated_cache = False
+                if cached_doc is not None and cached_doc.external_id.startswith("ondemand:pr-"):
+                    cached_meta = (cached_doc.parsed_payload or {}).get("source_metadata") or {}
+                    cached_files = cached_meta.get("changed_files") or []
+                    stale_truncated_cache = any(
+                        isinstance(f, dict) and len(str(f.get("patch") or "")) == 1500
+                        for f in cached_files
+                    )
+                if cached_doc is not None and not stale_truncated_cache:
                     chunks = list(DocumentChunk.objects.filter(external_source=cached_doc).order_by("start_line"))
-                    collected_hits.extend(_chunks_to_rag_hits(chunks, project=project, score=0.95))
+                    collected_hits.extend(_chunks_to_rag_hits(chunks, project=project))
                     continue
 
                 lookups_done += 1
@@ -425,7 +599,7 @@ def lookup_and_cache_github_evidence(
                         qdrant_service=qdrant_service,
                     )
                     chunks = list(DocumentChunk.objects.filter(external_source=res["source"]).order_by("start_line"))
-                    collected_hits.extend(_chunks_to_rag_hits(chunks, project=project, score=0.95))
+                    collected_hits.extend(_chunks_to_rag_hits(chunks, project=project))
                 except GitHubUnauthorizedError:
                     notes.append(f"GitHub authorization denied reading PR #{pr_num} on {repo.repository_identifier}.")
                 except GitHubClientError:
@@ -442,7 +616,7 @@ def lookup_and_cache_github_evidence(
                 ).first()
                 if cached_doc is not None:
                     chunks = list(DocumentChunk.objects.filter(external_source=cached_doc).order_by("start_line"))
-                    collected_hits.extend(_chunks_to_rag_hits(chunks, project=project, score=0.94))
+                    collected_hits.extend(_chunks_to_rag_hits(chunks, project=project))
                     continue
 
                 lookups_done += 1
@@ -470,7 +644,7 @@ def lookup_and_cache_github_evidence(
                         qdrant_service=qdrant_service,
                     )
                     chunks = list(DocumentChunk.objects.filter(external_source=res["source"]).order_by("start_line"))
-                    collected_hits.extend(_chunks_to_rag_hits(chunks, project=project, score=0.94))
+                    collected_hits.extend(_chunks_to_rag_hits(chunks, project=project))
                 except GitHubUnauthorizedError:
                     notes.append(f"GitHub authorization denied reading Issue #{iss_num} on {repo.repository_identifier}.")
                 except GitHubClientError:
@@ -491,7 +665,7 @@ def lookup_and_cache_github_evidence(
                 ).first()
                 if cached_doc is not None:
                     chunks = list(DocumentChunk.objects.filter(external_source=cached_doc).order_by("start_line"))
-                    collected_hits.extend(_chunks_to_rag_hits(chunks, project=project, score=0.95))
+                    collected_hits.extend(_chunks_to_rag_hits(chunks, project=project))
                     continue
 
                 lookups_done += 1
@@ -527,7 +701,7 @@ def lookup_and_cache_github_evidence(
                         qdrant_service=qdrant_service,
                     )
                     chunks = list(DocumentChunk.objects.filter(external_source=res["source"]).order_by("start_line"))
-                    collected_hits.extend(_chunks_to_rag_hits(chunks, project=project, score=0.95))
+                    collected_hits.extend(_chunks_to_rag_hits(chunks, project=project))
                 except GitHubClientError:
                     continue
 
@@ -545,7 +719,7 @@ def lookup_and_cache_github_evidence(
                 except GitHubClientError:
                     notes.append(f"Branch `{target_branch}` was not found on {repo.repository_identifier}.")
 
-            for fpath in intents["file_paths"]:
+            for fpath in missing_file_paths:
                 if lookups_done >= max_lookups:
                     break
                 lookups_done += 1
@@ -565,7 +739,50 @@ def lookup_and_cache_github_evidence(
                             embedding_service=embedding_service,
                             qdrant_service=qdrant_service,
                         )
-                        collected_hits.extend(_chunks_to_rag_hits(chunks, project=project, score=0.92))
+                        collected_hits.extend(_score_code_file_chunks(chunks[:40], project=project))
+                except (GitHubClientError, UnsafeRepositoryPathError):
+                    continue
+
+            for fname in missing_bare_filenames:
+                if lookups_done >= max_lookups:
+                    break
+                lookups_done += 1
+                try:
+                    matches = client.search_repository_code(
+                        owner, repo_name, f"filename:{fname}", max_items=3
+                    )
+                    exact_matches = [
+                        m for m in matches
+                        if str(m.get("path") or "").rsplit("/", 1)[-1].lower() == fname.lower()
+                    ]
+                    if not exact_matches:
+                        continue
+                    for match in exact_matches[: 1 if len(exact_matches) == 1 else 2]:
+                        if lookups_done >= max_lookups:
+                            break
+                        lookups_done += 1
+                        fetched = client.get_file_content_at_ref(
+                            owner, repo_name, match["path"], ref=target_branch or ""
+                        )
+                        if fetched is not None:
+                            raw_bytes, html_url = fetched
+                            chunks = _ingest_and_cache_ondemand_code_file(
+                                user=user,
+                                repository=repo,
+                                file_path=match["path"],
+                                branch=target_branch or repo.default_branch or "HEAD",
+                                raw_bytes=raw_bytes,
+                                html_url=html_url or match.get("html_url", ""),
+                                embedding_service=embedding_service,
+                                qdrant_service=qdrant_service,
+                            )
+                            slice_cap = 40 if len(exact_matches) == 1 else 4
+                            collected_hits.extend(_score_code_file_chunks(chunks[:slice_cap], project=project))
+                    if len(exact_matches) > 1:
+                        notes.append(
+                            f"Multiple files named `{fname}` matched on GitHub: {', '.join(m['path'] for m in exact_matches)}. "
+                            "Ask the user which file path they mean if the question targets only one."
+                        )
                 except (GitHubClientError, UnsafeRepositoryPathError):
                     continue
 
@@ -591,6 +808,30 @@ def lookup_and_cache_github_evidence(
                 except GitHubClientError:
                     pass
 
+            if wants_contributors and lookups_done < max_lookups:
+                meta = dict(repo.github_metadata or {})
+                existing_contribs = meta.get("contributors") or []
+                needs_contrib_refresh = (
+                    not existing_contribs
+                    or any(
+                        isinstance(c, dict) and not str(c.get("type") or "").strip()
+                        for c in existing_contribs
+                    )
+                )
+                if needs_contrib_refresh:
+                    lookups_done += 1
+                    try:
+                        fresh_contribs = client.list_contributors(owner, repo_name, max_items=30)
+                        if fresh_contribs:
+                            meta["contributors"] = fresh_contribs
+                            counts = dict(meta.get("counts") or {})
+                            counts["contributors"] = len(fresh_contribs)
+                            meta["counts"] = counts
+                            repo.github_metadata = meta
+                            repo.save(update_fields=["github_metadata", "updated_at"])
+                    except GitHubClientError as exc:
+                        logger.debug("On-demand contributor refresh failed for %s: %s", repo.repository_identifier, exc)
+
             if intents["wants_collaborators"] and lookups_done < max_lookups:
                 lookups_done += 1
                 try:
@@ -608,7 +849,13 @@ def lookup_and_cache_github_evidence(
                     pass
 
             # 6. Low-evidence GitHub code search fallback (finds files past 1000-file initial cap)
-            if low_evidence and not collected_hits and lookups_done < max_lookups:
+            if (
+                low_evidence
+                and not wants_contributors
+                and not matched_targets
+                and not collected_hits
+                and lookups_done < max_lookups
+            ):
                 lookups_done += 1
                 try:
                     matches = client.search_repository_code(owner, repo_name, question, max_items=2)

@@ -846,7 +846,9 @@ def _sync_repository_snapshot_inner(
             repository.repository_identifier = meta.identifier
             repository.default_branch = meta.default_branch
             repository.is_private = meta.is_private
-            repository.connection_status = ConnectionStatus.SYNCED
+            repository.connection_status = (
+                ConnectionStatus.SYNCING if auto_index_on_sync else ConnectionStatus.SYNCED
+            )
             repository.last_error = ""
             repository.last_synced_at = timezone.now()
             repository.save()
@@ -992,7 +994,7 @@ def _sync_repository_snapshot_inner(
             repository.repository_identifier = meta.identifier
             repository.default_branch = meta.default_branch
             repository.is_private = meta.is_private
-            repository.connection_status = ConnectionStatus.SYNCED
+            repository.connection_status = ConnectionStatus.SYNCING
             repository.ignored_files_count = state["ignored_count"]
             repository.last_error = ""
             repository.last_synced_at = timezone.now()
@@ -1084,6 +1086,9 @@ def _sync_repository_snapshot_inner(
                 storage=storage_backend,
                 progress_callback=_on_index_progress,
             )
+            repository.connection_status = ConnectionStatus.SYNCED
+            repository.last_error = ""
+            repository.save(update_fields=["connection_status", "last_error", "updated_at"])
             _update_repo_progress(
                 repository,
                 stage="completed",
@@ -1095,14 +1100,18 @@ def _sync_repository_snapshot_inner(
                 chunks_total=idx_result["total_chunks"],
             )
         except ServiceError as exc:
+            repository.connection_status = ConnectionStatus.FAILED
             repository.last_error = f"Vector indexing failed: {exc.detail}"[:1000]
-            repository.save(update_fields=["last_error", "updated_at"])
+            repository.save(update_fields=["connection_status", "last_error", "updated_at"])
             _update_repo_progress(
                 repository,
                 stage="failed",
                 message=f"Vector indexing failed: {exc.detail}"[:500],
             )
             raise
+    elif repository.connection_status != ConnectionStatus.SYNCED:
+        repository.connection_status = ConnectionStatus.SYNCED
+        repository.save(update_fields=["connection_status", "updated_at"])
 
     return get_repository_for_user(user=acting_user, repository_id=repository.id)
 

@@ -347,6 +347,26 @@ def test_project_chat_prompt_includes_repository_commit_date_and_metadata(rag_en
             "forks_count": 7,
             "open_issues_count": 3,
             "primary_language": "Java",
+            "languages": [
+                {"language": "Java", "percentage": 97.59},
+                {"language": "JavaScript", "percentage": 1.38},
+                {"language": "CSS", "percentage": 0.32},
+                {"language": "PLpgSQL", "percentage": 0.29},
+                {"language": "Shell", "percentage": 0.21},
+                {"language": "HTML", "percentage": 0.11},
+                {"language": "Groovy", "percentage": 0.06},
+                {"language": "Python", "percentage": 0.03},
+                {"language": "Ruby", "percentage": 0.0},
+            ],
+            "recent_commits": [
+                {
+                    "short_sha": f"abc{i}def",
+                    "date": "2026-12-09T18:30:00Z",
+                    "author": "Alice Dev",
+                    "message": "chore(deps): long commit message " + ("x" * 180),
+                }
+                for i in range(5)
+            ],
             "recent_pull_requests": [
                 {
                     "number": 26618,
@@ -358,6 +378,19 @@ def test_project_chat_prompt_includes_repository_commit_date_and_metadata(rag_en
                     "merged_at": "2026-12-11T14:41:36Z",
                     "updated_at": "2026-12-11T14:41:36Z",
                 }
+            ]
+            + [
+                {
+                    "number": 26660 + i,
+                    "title": "chore(deps): very long dependabot title " + ("y" * 160),
+                    "state": "open",
+                    "author": "dependabot[bot]",
+                    "head_branch": f"dependabot-maven-very-long-branch-name-{i}-" + ("z" * 60),
+                    "base_branch": "master",
+                    "merged_at": "",
+                    "updated_at": "2026-12-14T08:00:00Z",
+                }
+                for i in range(5)
             ],
         },
     )
@@ -380,6 +413,10 @@ def test_project_chat_prompt_includes_repository_commit_date_and_metadata(rag_en
     assert "Alice Dev" in prompt_user_content
     assert "ci/fix-rebuild-image" in prompt_user_content
     assert "PR #26618" in prompt_user_content
+    assert "Languages breakdown:" in prompt_user_content
+    assert "JavaScript (1.38%)" in prompt_user_content
+    assert "PLpgSQL (0.29%)" in prompt_user_content
+    assert "Ruby (0.0%)" in prompt_user_content
 
 
 @pytest.mark.django_db
@@ -492,3 +529,723 @@ def test_project_chat_on_demand_github_lookup_chunks_and_caches_in_qdrant(
     )
     assert resp2.status_code == 201
     assert pr_calls["count"] == 1
+
+
+@pytest.mark.django_db
+def test_ondemand_pr_preserves_full_multihunk_patch_overview_and_bot_ranking(
+    monkeypatch, settings, rag_env
+):
+    from core.ingestion.github_client import GitHubClient
+
+    settings.GITHUB_ON_DEMAND_LOOKUP_ENABLED = True
+    settings.QDRANT_ON_DEMAND_MAX_CHUNKS = 50
+
+    user = User.objects.create_user(email="multihunk@example.com", password="Password123!")
+    org = Organization.objects.create(name="MH Org", slug="mh-org", owner=user)
+    Membership.objects.create(organization=org, user=user, role=OrganizationRole.OWNER)
+    project = Project.objects.create(organization=org, name="MH Project", created_by=user)
+    Repository.objects.create(
+        project=project,
+        provider=RepositoryProvider.GITHUB,
+        repository_url="https://github.com/acme/routes",
+        repository_identifier="acme/routes",
+        default_branch="master",
+    )
+
+    padding_lines = "\n".join(f"// context line {i} " + ("x" * 60) for i in range(30))
+    long_patch = (
+        "@@ -70,3 +70,1 @@\n-import org.springframework.web.multipart.MultipartFile;\n"
+        + padding_lines
+        + "\n@@ -514,10 +504,5 @@\n-      for (Map.Entry<String, MultipartFile> file : getFileMap().entrySet()) {\n+      for (Part part : request.getParts()) {"
+    )
+    assert len(long_patch) > 1800
+
+    def gh_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/repos/acme/routes/pulls/26573":
+            return httpx.Response(
+                200,
+                json={
+                    "id": 26573,
+                    "number": 26573,
+                    "title": "fix: solve duplicate multipart forwarding [DHIS2-22596]",
+                    "state": "closed",
+                    "created_at": "2026-12-04T13:38:37Z",
+                    "updated_at": "2026-12-08T07:40:42Z",
+                    "merged_at": "2026-12-08T07:40:40Z",
+                    "user": {"login": "cjmamo"},
+                    "base": {"ref": "master"},
+                    "head": {"ref": "DHIS2-22596"},
+                    "html_url": "https://github.com/acme/routes/pull/26573",
+                },
+            )
+        if path == "/repos/acme/routes/pulls/26573/files":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "filename": "RouteService.java",
+                        "status": "modified",
+                        "additions": 10,
+                        "deletions": 29,
+                        "patch": long_patch,
+                    }
+                ],
+            )
+        if path == "/repos/acme/routes/issues/26573/comments":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 1,
+                        "user": {"login": "sonarqubecloud[bot]"},
+                        "created_at": "2026-12-08T07:00:00Z",
+                        "body": "Quality Gate passed with 0 new issues.",
+                    }
+                ],
+            )
+        if path == "/repos/acme/routes/pulls/26573/comments":
+            return httpx.Response(200, json=[])
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    monkeypatch.setattr(
+        "apps.assistant.services.github_ondemand_service._default_github_client",
+        lambda token: GitHubClient(
+            access_token=token,
+            http_client=httpx.Client(transport=httpx.MockTransport(gh_handler)),
+        ),
+    )
+
+    rag_env["state"]["groq_body"] = "Observed in [C1] and [C2]: PR #26573 removed getFileMap()."
+    client = APIClient()
+    client.force_authenticate(user=user)
+    resp = client.post(
+        f"/api/assistant/projects/{project.id}/chat/",
+        {"question": "Summarize PR #26573"},
+        format="json",
+    )
+    assert resp.status_code == 201
+    prompt_content = rag_env["state"]["captured_requests"][0]["messages"][-1]["content"]
+    assert "created=2026-12-04T13:38:37Z" in prompt_content
+    assert "merged=2026-12-08T07:40:40Z" in prompt_content
+    assert "getFileMap().entrySet()" in prompt_content
+    citations = resp.json()["assistant_message"]["citations"]
+    assert citations[0]["label"] == "C1"
+    assert citations[0]["qualified_name"].startswith("PR #26573:")
+
+
+@pytest.mark.django_db
+def test_project_chat_budgets_tpm_and_retries_on_groq_413(monkeypatch, settings, rag_env):
+    settings.GROQ_MAX_TOKENS = 4096
+    settings.GROQ_TPM_LIMIT = 8000
+    settings.RAG_MAX_PROMPT_TOKENS = 1500
+    settings.RAG_MAX_CONTEXT_CHARS = 3000
+
+    user = User.objects.create_user(email="budget413@example.com", password="Password123!")
+    org = Organization.objects.create(name="Budget Org", slug="budget-org", owner=user)
+    Membership.objects.create(organization=org, user=user, role=OrganizationRole.OWNER)
+    project = Project.objects.create(organization=org, name="Budget Proj", created_by=user)
+
+    rag_env["qdrant"].ensure_collection(allow_create=True)
+    big_text = "def verify_token(): " + ("x = 1\n" * 600)
+    emb = rag_env["embedder"].embed_documents([big_text])[0]
+    rag_env["qdrant"].upsert_chunks(
+        [
+            VectorChunkRecord(
+                tenant_id=str(org.id),
+                project_id=str(project.id),
+                chunk_id="budget-chk-1",
+                dense_vector=emb.dense,
+                sparse_vector=emb.sparse,
+                source_type="github",
+                language="python",
+                file_path="src/auth.py",
+                extra_payload={
+                    "document_id": "doc-b1",
+                    "start_line": 1,
+                    "end_line": 60,
+                    "symbol_name": "verify_token",
+                    "content": big_text,
+                },
+            )
+        ]
+    )
+
+    # First call sees Groq 413 TPM exceeded; automatic tighter-budget retry succeeds
+    attempts = {"count": 0}
+    captured_max_tokens = []
+    captured_prompt_lens = []
+
+    def retry_413_handler(request: httpx.Request) -> httpx.Response:
+        import json
+
+        req_json = json.loads(request.read().decode("utf-8"))
+        attempts["count"] += 1
+        captured_max_tokens.append(req_json["max_tokens"])
+        captured_prompt_lens.append(sum(len(m["content"]) for m in req_json["messages"]))
+        if attempts["count"] == 1:
+            return httpx.Response(
+                413,
+                json={
+                    "error": {
+                        "message": "Request too large for model on tokens per minute (TPM): Limit 8000, Requested 8610"
+                    }
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "model": req_json["model"],
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "Observed in [C1]: verified token."},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 500, "completion_tokens": 20, "total_tokens": 520},
+            },
+        )
+
+    monkeypatch.setattr(
+        "apps.assistant.services.rag_service.get_configured_llm_provider",
+        lambda: GroqLLMProvider(
+            api_key="gsk_test_key",
+            base_url="https://api.groq.com/openai/v1",
+            model="openai/gpt-oss-20b",
+            max_tokens=4096,
+            http_client=httpx.Client(transport=httpx.MockTransport(retry_413_handler)),
+        ),
+    )
+
+    client = APIClient()
+    client.force_authenticate(user=user)
+    resp = client.post(
+        f"/api/assistant/projects/{project.id}/chat/",
+        {"question": "Explain verify_token"},
+        format="json",
+    )
+    assert resp.status_code == 201
+    assert attempts["count"] == 2
+    assert captured_max_tokens[1] <= 1536
+    assert captured_prompt_lens[1] < captured_prompt_lens[0]
+    assert "Observed in [C1]" in resp.json()["assistant_message"]["content"]
+
+
+@pytest.mark.django_db
+def test_ondemand_pr_prioritizes_production_and_unit_tests_over_e2e_fixtures(
+    monkeypatch, settings, rag_env
+):
+    from core.ingestion.github_client import GitHubClient
+
+    settings.GITHUB_ON_DEMAND_LOOKUP_ENABLED = True
+    settings.QDRANT_ON_DEMAND_MAX_CHUNKS = 80
+    settings.RAG_TOP_K = 6
+
+    user = User.objects.create_user(email="prrank@example.com", password="Password123!")
+    org = Organization.objects.create(name="Rank Org", slug="rank-org", owner=user)
+    Membership.objects.create(organization=org, user=user, role=OrganizationRole.OWNER)
+    project = Project.objects.create(organization=org, name="Rank Proj", created_by=user)
+    Repository.objects.create(
+        project=project,
+        provider=RepositoryProvider.GITHUB,
+        repository_url="https://github.com/acme/analytics",
+        repository_identifier="acme/analytics",
+        default_branch="master",
+    )
+
+    e2e_patch = "\n".join(f"+    String expectedMetaData{i} = \"json_blob_{i}\";" for i in range(60))
+    files_payload = [
+        {
+            "filename": f"dhis-test-e2e/src/test/java/Enrollments{i}AutoTest.java",
+            "status": "modified",
+            "additions": 60,
+            "deletions": 0,
+            "patch": e2e_patch,
+        }
+        for i in range(4)
+    ]
+    files_payload.extend(
+        [
+            {
+                "filename": "dhis-test-e2e/scenarios/enroll-query.json",
+                "status": "modified",
+                "additions": 5,
+                "deletions": 0,
+                "patch": "@@ -1,1 +1,2 @@\n+\"enrollmentStatus=COMPLETED\"",
+            },
+            {
+                "filename": "dhis-api/src/main/java/org/hisp/dhis/common/EventDataQueryRequest.java",
+                "status": "modified",
+                "additions": 10,
+                "deletions": 1,
+                "patch": (
+                    "@@ -340,1 +340,8 @@\n"
+                    "+  private static Set<EnrollmentStatus> getEnrollmentStatus(programStatus, enrollmentStatus) {\n"
+                    "+    if (isNotEmpty(programStatus) && isNotEmpty(enrollmentStatus)) throw new IllegalQueryException(E7139);\n"
+                    "+    return isNotEmpty(enrollmentStatus) ? enrollmentStatus : programStatus;\n"
+                    "+  }"
+                ),
+            },
+            {
+                "filename": "dhis-api/src/test/java/org/hisp/dhis/common/EventDataQueryRequestTest.java",
+                "status": "modified",
+                "additions": 8,
+                "deletions": 0,
+                "patch": "@@ -317,1 +317,5 @@\n+  void deprecatedProgramStatusIsMapped() { assertEquals(Set.of(COMPLETED), req.getEnrollmentStatus()); }",
+            },
+        ]
+    )
+
+    def gh_handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/repos/acme/analytics/pulls/26170":
+            return httpx.Response(
+                200,
+                json={
+                    "id": 26170,
+                    "number": 26170,
+                    "title": "fix: accept enrollmentStatus, deprecate programStatus [DHIS2-22436]",
+                    "state": "closed",
+                    "created_at": "2026-11-10T10:00:00Z",
+                    "updated_at": "2026-11-13T14:32:16Z",
+                    "merged_at": "2026-11-13T14:32:16Z",
+                    "user": {"login": "luciano-fiandesio"},
+                    "base": {"ref": "master"},
+                    "head": {"ref": "DHIS2-22436"},
+                    "html_url": "https://github.com/acme/analytics/pull/26170",
+                },
+            )
+        if path == "/repos/acme/analytics/pulls/26170/files":
+            return httpx.Response(200, json=files_payload)
+        if path in {
+            "/repos/acme/analytics/pulls/26170/comments",
+            "/repos/acme/analytics/issues/26170/comments",
+        }:
+            return httpx.Response(200, json=[])
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    monkeypatch.setattr(
+        "apps.assistant.services.github_ondemand_service._default_github_client",
+        lambda token: GitHubClient(
+            access_token=token,
+            http_client=httpx.Client(transport=httpx.MockTransport(gh_handler)),
+        ),
+    )
+
+    rag_env["state"]["groq_body"] = "Observed in [C1] and [C2]: getEnrollmentStatus maps fallback or throws E7139."
+    client = APIClient()
+    client.force_authenticate(user=user)
+    resp = client.post(
+        f"/api/assistant/projects/{project.id}/chat/",
+        {"question": "Summarize PR #26170"},
+        format="json",
+    )
+    assert resp.status_code == 201
+    prompt_content = rag_env["state"]["captured_requests"][0]["messages"][-1]["content"]
+    assert "getEnrollmentStatus" in prompt_content
+    assert "IllegalQueryException(E7139)" in prompt_content
+    assert "deprecatedProgramStatusIsMapped" in prompt_content
+    citations = resp.json()["assistant_message"]["citations"]
+    assert citations[0]["qualified_name"].startswith("PR #26170:")
+    assert citations[1]["qualified_name"] == "PR #26170 > dhis-api/src/main/java/org/hisp/dhis/common/EventDataQueryRequest.java"
+
+
+@pytest.mark.django_db
+def test_contributor_type_clarification_and_followup_filtering(rag_env, monkeypatch, settings):
+    """AI asks which contributor type when unspecified, refreshes legacy metadata, and filters on reply."""
+    from core.ingestion.github_client import GitHubClient
+
+    settings.GITHUB_ON_DEMAND_LOOKUP_ENABLED = True
+
+    user = User.objects.create_user(email="contrib@example.com", password="Password123!")
+    org = Organization.objects.create(name="Contrib Org", slug="contrib-org", owner=user)
+    Membership.objects.create(organization=org, user=user, role=OrganizationRole.OWNER)
+    project = Project.objects.create(organization=org, name="Contrib Project", created_by=user)
+
+    # Seed legacy contributors without 'type' to verify on-demand hydration captures 'type' from GitHub
+    repo = Repository.objects.create(
+        project=project,
+        provider=RepositoryProvider.GITHUB,
+        repository_url="https://github.com/acme/analytics",
+        repository_identifier="acme/analytics",
+        default_branch="master",
+        github_metadata={
+            "contributors": [
+                {"login": "larshelge", "contributions": 3288},
+                {"login": "dependabot[bot]", "contributions": 1949},
+            ]
+        },
+    )
+
+    gh_calls: list[str] = []
+
+    def gh_handler(request: httpx.Request) -> httpx.Response:
+        gh_calls.append(request.url.path)
+        if request.url.path == "/repos/acme/analytics/contributors":
+            return httpx.Response(
+                200,
+                json=[
+                    {"login": "larshelge", "type": "User", "contributions": 3288, "html_url": "https://github.com/larshelge"},
+                    {"login": "dependabot[bot]", "type": "Bot", "contributions": 1949, "html_url": "https://github.com/apps/dependabot"},
+                    {"login": "zubaira", "type": "User", "contributions": 791, "html_url": "https://github.com/zubaira"},
+                    {"login": "mortenoh", "type": "User", "contributions": 782, "html_url": "https://github.com/mortenoh"},
+                ],
+            )
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    monkeypatch.setattr(
+        "apps.assistant.services.github_ondemand_service._default_github_client",
+        lambda token: GitHubClient(
+            access_token=token,
+            http_client=httpx.Client(transport=httpx.MockTransport(gh_handler)),
+        ),
+    )
+
+    client = APIClient()
+    client.force_authenticate(user=user)
+
+    # Turn 1: Unspecified contributor type -> hydrates 'type' and instructs Groq to ask user
+    rag_env["state"]["groq_body"] = (
+        "Which contributor type would you like to see: `User` (human contributors), "
+        "`Bot` (bot accounts), or `All` (both combined)?"
+    )
+    turn1 = client.post(
+        f"/api/assistant/projects/{project.id}/chat/",
+        {"question": "Give me the top 3 contributors in the repo"},
+        format="json",
+    )
+    assert turn1.status_code == 201
+    conv_id = turn1.json()["conversation"]["id"]
+    assert "/repos/acme/analytics/contributors" in gh_calls
+
+    repo.refresh_from_db()
+    assert repo.github_metadata["contributors"][1]["type"] == "Bot"
+
+    prompt1 = rag_env["state"]["captured_requests"][0]["messages"][-1]["content"]
+    assert "Contributor Type Clarification Required:" in prompt1
+    assert "Available contributor types in repository metadata: User, Bot" in prompt1
+
+    # Turn 2: User selects 'User' -> filters out Bot accounts and resolves original question without extra GH call
+    gh_calls.clear()
+    rag_env["state"]["groq_body"] = (
+        "Top 3 `User` contributors: 1. larshelge (3288), 2. zubaira (791), 3. mortenoh (782)."
+    )
+    turn2 = client.post(
+        f"/api/assistant/projects/{project.id}/chat/",
+        {"question": "User", "conversation_id": conv_id},
+        format="json",
+    )
+    assert turn2.status_code == 201
+    assert gh_calls == []
+
+    prompt2 = rag_env["state"]["captured_requests"][1]["messages"][-1]["content"]
+    assert "Follow-up Contributor Filter Applied:" in prompt2
+    assert "filtered for type 'User': 1. larshelge [User] (3288), 2. zubaira [User] (791), 3. mortenoh [User] (782)" in prompt2
+    assert "dependabot[bot]" not in prompt2.split("filtered for type 'User':", 1)[1].splitlines()[0]
+
+    # Turn 3 (direct type specified upfront): No clarification asked, filters directly for Bot
+    turn3 = client.post(
+        f"/api/assistant/projects/{project.id}/chat/",
+        {"question": "Who are the bot contributors in this repo?"},
+        format="json",
+    )
+    assert turn3.status_code == 201
+    prompt3 = rag_env["state"]["captured_requests"][2]["messages"][-1]["content"]
+    assert "Contributor Type Clarification Required:" not in prompt3
+    assert "filtered for type 'Bot': 1. dependabot[bot] [Bot] (1949)" in prompt3
+
+
+@pytest.mark.django_db
+def test_universal_clarification_multi_repo_suggestions_and_followup_retrieval(rag_env):
+    """Multi-repo ambiguity prompt notes, suggested_replies extraction, and follow-up context resolution."""
+    user = User.objects.create_user(email="clarify@example.com", password="Password123!")
+    org = Organization.objects.create(name="Clarify Org", slug="clarify-org", owner=user)
+    Membership.objects.create(organization=org, user=user, role=OrganizationRole.OWNER)
+    project = Project.objects.create(organization=org, name="MultiRepo Project", created_by=user)
+
+    Repository.objects.create(
+        project=project,
+        provider=RepositoryProvider.GITHUB,
+        repository_url="https://github.com/acme/api-server",
+        repository_identifier="acme/api-server",
+        default_branch="main",
+    )
+    web_repo = Repository.objects.create(
+        project=project,
+        provider=RepositoryProvider.GITHUB,
+        repository_url="https://github.com/acme/web-ui",
+        repository_identifier="acme/web-ui",
+        default_branch="main",
+    )
+
+    chunk_text = "def web_ui_login(token): return verify_web_session(token)"
+    emb = rag_env["embedder"].embed_documents([chunk_text])[0]
+    rag_env["qdrant"].upsert_chunks(
+        [
+            VectorChunkRecord(
+                chunk_id="web-login-chunk",
+                tenant_id=str(org.id),
+                project_id=str(project.id),
+                file_path="web-ui/src/auth/login.py",
+                language="python",
+                dense_vector=emb.dense,
+                sparse_vector=emb.sparse,
+                extra_payload={
+                    "document_id": "doc-web-1",
+                    "repository_id": str(web_repo.id),
+                    "document_type": "code",
+                    "start_line": 10,
+                    "end_line": 15,
+                    "source_commit_sha": "abc123",
+                    "symbol_name": "web_ui_login",
+                    "qualified_name": "web_ui_login",
+                    "content": chunk_text,
+                    "content_hash": "h-web",
+                },
+            )
+        ]
+    )
+
+    client = APIClient()
+    client.force_authenticate(user=user)
+
+    # Turn 1: Ambiguous across two repos -> Multi-Repository Scope Note + extracted suggested_replies
+    rag_env["state"]["groq_body"] = (
+        "Which repository would you like me to check for login?\n"
+        "- `acme/api-server` — backend API repository\n"
+        "- `acme/web-ui` — frontend web repository"
+    )
+    turn1 = client.post(
+        f"/api/assistant/projects/{project.id}/chat/",
+        {"question": "Explain how login works"},
+        format="json",
+    )
+    assert turn1.status_code == 201
+    data1 = turn1.json()
+    assert data1["assistant_message"]["suggested_replies"] == ["acme/api-server", "acme/web-ui"]
+    prompt1 = rag_env["state"]["captured_requests"][0]["messages"][-1]["content"]
+    assert "Multi-Repository Scope Note:" in prompt1
+
+    # Turn 2: User selects 'acme/web-ui' -> resolves follow-up context with earlier question
+    conv_id = data1["conversation"]["id"]
+    rag_env["state"]["groq_body"] = "Observed in [C1]: `web_ui_login` calls `verify_web_session`."
+    turn2 = client.post(
+        f"/api/assistant/projects/{project.id}/chat/",
+        {"question": "acme/web-ui", "conversation_id": conv_id},
+        format="json",
+    )
+    assert turn2.status_code == 201
+    prompt2 = rag_env["state"]["captured_requests"][1]["messages"][-1]["content"]
+    assert "Follow-up Clarification Resolved:" in prompt2
+    assert "Explain how login works" in prompt2
+    assert "web_ui_login" in prompt2
+    assert turn2.json()["assistant_message"]["suggested_replies"] == []
+    turn2_citations = turn2.json()["assistant_message"]["citations"]
+    assert turn2_citations[0]["github_url"] == (
+        "https://github.com/acme/web-ui/blob/abc123/web-ui/src/auth/login.py#L10-L15"
+    )
+    assert turn2_citations[0]["source_url"] == turn2_citations[0]["github_url"]
+
+
+@pytest.mark.django_db
+def test_bare_filename_summary_expands_full_file_and_avoids_substring_false_match(rag_env):
+    """Asking about 'Dashboard.java' loads class overview + methods from MySQL without matching EmbeddedDashboard.java."""
+    from apps.knowledge_base.models import DocumentChunk
+
+    user = User.objects.create_user(email="filesum@example.com", password="Password123!")
+    org = Organization.objects.create(name="FileSum Org", slug="filesum-org", owner=user)
+    Membership.objects.create(organization=org, user=user, role=OrganizationRole.OWNER)
+    project = Project.objects.create(organization=org, name="FileSum Project", created_by=user)
+
+    repo = Repository.objects.create(
+        project=project,
+        provider=RepositoryProvider.GITHUB,
+        repository_url="https://github.com/dhis2/dhis2-core",
+        repository_identifier="dhis2/dhis2-core",
+        default_branch="master",
+        latest_commit_sha="ffb40bcdb7c9",
+    )
+
+    dash_path = "dhis-2/dhis-api/src/main/java/org/hisp/dhis/dashboard/Dashboard.java"
+    emb_dash_path = "dhis-2/dhis-api/src/main/java/org/hisp/dhis/dashboard/embedded/EmbeddedDashboard.java"
+
+    chunks_to_seed = [
+        (
+            "c-dash-pkg",
+            dash_path,
+            30,
+            30,
+            "package org.hisp.dhis.dashboard;",
+            {"chunk_role": "grouped_declarations", "symbol_name": "org.hisp.dhis.dashboard"},
+        ),
+        (
+            "c-dash-class",
+            dash_path,
+            92,
+            403,
+            "@Entity\n@Table(name = \"dashboard\")\npublic class Dashboard extends BaseMetadataObject implements IdentifiableObject, FavoritableObject {\n  private List<DashboardItem> items;\n  private Layout layout;\n}",
+            {"chunk_role": "parent_context", "symbol_name": "Dashboard", "qualified_name": "Dashboard"},
+        ),
+        (
+            "c-dash-ctor",
+            dash_path,
+            168,
+            170,
+            "public Dashboard(String name) { this.name = name; }",
+            {"chunk_role": "symbol", "symbol_name": "Dashboard", "qualified_name": "Dashboard.Dashboard"},
+        ),
+        (
+            "c-dash-items",
+            dash_path,
+            205,
+            211,
+            "public List<DashboardItem> getItems() { return items; }",
+            {"chunk_role": "symbol", "symbol_name": "getItems", "qualified_name": "Dashboard.getItems"},
+        ),
+        (
+            "c-emb-dash",
+            emb_dash_path,
+            45,
+            61,
+            "public class EmbeddedDashboard { private String provider; }",
+            {"chunk_role": "parent_context", "symbol_name": "EmbeddedDashboard", "qualified_name": "EmbeddedDashboard"},
+        ),
+    ]
+
+    for cid, fpath, sline, eline, text, meta in chunks_to_seed:
+        DocumentChunk.objects.create(
+            project=project,
+            repository=repo,
+            chunk_id=cid,
+            document_type="code",
+            language="java",
+            file_path=fpath,
+            start_line=sline,
+            end_line=eline,
+            content=text,
+            content_hash=hashlib.sha256(text.encode()).hexdigest(),
+            metadata={**meta, "source_commit_sha": "ffb40bcdb7c9"},
+            source_location={"file_path": fpath, "start_line": sline, "end_line": eline, "source_commit_sha": "ffb40bcdb7c9"},
+        )
+
+    # Seed ONLY the tiny constructor chunk in Qdrant to reproduce the original bug
+    ctor_text = "public Dashboard(String name) { this.name = name; }"
+    emb = rag_env["embedder"].embed_documents([ctor_text])[0]
+    rag_env["qdrant"].upsert_chunks(
+        [
+            VectorChunkRecord(
+                chunk_id="c-dash-ctor",
+                tenant_id=str(org.id),
+                project_id=str(project.id),
+                file_path=dash_path,
+                language="java",
+                dense_vector=emb.dense,
+                sparse_vector=emb.sparse,
+                extra_payload={
+                    "document_id": "doc-dash",
+                    "repository_id": str(repo.id),
+                    "document_type": "code",
+                    "start_line": 168,
+                    "end_line": 170,
+                    "source_commit_sha": "ffb40bcdb7c9",
+                    "symbol_name": "Dashboard",
+                    "qualified_name": "Dashboard.Dashboard",
+                    "content": ctor_text,
+                    "content_hash": hashlib.sha256(ctor_text.encode()).hexdigest(),
+                },
+            )
+        ]
+    )
+
+    rag_env["state"]["groq_body"] = "Observed in [C1]: Dashboard is a JPA @Entity mapping table dashboard."
+    client = APIClient()
+    client.force_authenticate(user=user)
+    resp = client.post(
+        f"/api/assistant/projects/{project.id}/chat/",
+        {"question": "Tell me the summary of the work in this file Dashboard.java"},
+        format="json",
+    )
+    assert resp.status_code == 201
+    prompt = rag_env["state"]["captured_requests"][0]["messages"][-1]["content"]
+    # Class overview (parent_context) and getItems must be included alongside constructor, never EmbeddedDashboard
+    assert "@Table(name = \"dashboard\")" in prompt
+    assert "BaseMetadataObject" in prompt
+    assert "getItems()" in prompt
+    assert "EmbeddedDashboard" not in prompt
+
+
+@pytest.mark.django_db
+def test_unindexed_bare_filename_fetches_from_github_ondemand(rag_env, monkeypatch, settings):
+    """Asking about a bare filename not in MySQL uses GitHub filename search and ingests all chunks."""
+    from core.ingestion.github_client import GitHubClient
+
+    settings.GITHUB_ON_DEMAND_LOOKUP_ENABLED = True
+    user = User.objects.create_user(email="ondemandfile@example.com", password="Password123!")
+    org = Organization.objects.create(name="OD File Org", slug="od-file-org", owner=user)
+    Membership.objects.create(organization=org, user=user, role=OrganizationRole.OWNER)
+    project = Project.objects.create(organization=org, name="OD File Proj", created_by=user)
+
+    Repository.objects.create(
+        project=project,
+        provider=RepositoryProvider.GITHUB,
+        repository_url="https://github.com/acme/backend",
+        repository_identifier="acme/backend",
+        default_branch="main",
+    )
+
+    sample_java = (
+        "package org.acme;\n\n"
+        "public class RouteHelper {\n"
+        "    public String normalizePath(String raw) {\n"
+        "        return raw.trim();\n"
+        "    }\n"
+        "}\n"
+    )
+    import base64
+
+    def gh_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/search/code":
+            assert "filename:RouteHelper.java" in request.url.params.get("q", "")
+            return httpx.Response(
+                200,
+                json={
+                    "items": [
+                        {
+                            "path": "src/main/java/org/acme/RouteHelper.java",
+                            "html_url": "https://github.com/acme/backend/blob/main/src/main/java/org/acme/RouteHelper.java",
+                        }
+                    ]
+                },
+            )
+        if request.url.path == "/repos/acme/backend/contents/src/main/java/org/acme/RouteHelper.java":
+            return httpx.Response(
+                200,
+                json={
+                    "type": "file",
+                    "encoding": "base64",
+                    "content": base64.b64encode(sample_java.encode()).decode(),
+                    "html_url": "https://github.com/acme/backend/blob/main/src/main/java/org/acme/RouteHelper.java",
+                },
+            )
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    monkeypatch.setattr(
+        "apps.assistant.services.github_ondemand_service._default_github_client",
+        lambda token: GitHubClient(
+            access_token=token,
+            http_client=httpx.Client(transport=httpx.MockTransport(gh_handler)),
+        ),
+    )
+
+    rag_env["state"]["groq_body"] = "Observed in [C1]: RouteHelper exposes normalizePath."
+    client = APIClient()
+    client.force_authenticate(user=user)
+    resp = client.post(
+        f"/api/assistant/projects/{project.id}/chat/",
+        {"question": "Summarize RouteHelper.java"},
+        format="json",
+    )
+    assert resp.status_code == 201
+    prompt = rag_env["state"]["captured_requests"][0]["messages"][-1]["content"]
+    assert "public class RouteHelper" in prompt
+    assert "normalizePath" in prompt

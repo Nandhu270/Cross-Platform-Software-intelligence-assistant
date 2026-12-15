@@ -472,6 +472,7 @@ class GitHubClient:
         return [
             {
                 "login": str(item.get("login") or ""),
+                "type": str(item.get("type") or "User"),
                 "contributions": int(item.get("contributions") or 0),
                 "html_url": str(item.get("html_url") or ""),
                 "avatar_url": str(item.get("avatar_url") or ""),

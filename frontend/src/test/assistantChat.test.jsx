@@ -224,4 +224,156 @@ describe('Phase 7 Frontend Project AI Chat & Citations', () => {
     // Question input is preserved when Groq fails (no fake success/reset)
     expect(textarea).toHaveValue('Follow-up question');
   });
+
+  it('renders quick-reply chips on clarification messages and sends clicked option in same conversation', async () => {
+    const user = userEvent.setup();
+    assistantApi.askQuestion
+      .mockResolvedValueOnce({
+        conversation: {
+          id: 'conv-clarify',
+          project_id: 'proj-1',
+          title: 'Top contributors',
+        },
+        user_message: {
+          id: 'msg-u1',
+          role: 'user',
+          content: 'Top contributors',
+        },
+        assistant_message: {
+          id: 'msg-a1',
+          role: 'assistant',
+          content: 'Which contributor type would you like?\n- **User**\n- **Bot**\n- **All**',
+          evidence_status: 'grounded',
+          suggested_replies: ['User', 'Bot', 'All'],
+          citations: [],
+        },
+      })
+      .mockResolvedValueOnce({
+        conversation: {
+          id: 'conv-clarify',
+          project_id: 'proj-1',
+          title: 'Top contributors',
+        },
+        user_message: {
+          id: 'msg-u2',
+          role: 'user',
+          content: 'User',
+        },
+        assistant_message: {
+          id: 'msg-a2',
+          role: 'assistant',
+          content: 'Top User contributor: larshelge (3288).',
+          evidence_status: 'grounded',
+          suggested_replies: [],
+          citations: [],
+        },
+      });
+
+    renderChatRoute('proj-1');
+    const textarea = await screen.findByLabelText(/project question/i);
+    await user.type(textarea, 'Top contributors');
+    await user.click(screen.getByRole('button', { name: /ask assistant/i }));
+
+    const userChip = await screen.findByRole('button', { name: 'User' });
+    expect(screen.getByRole('button', { name: 'Bot' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'All' })).toBeInTheDocument();
+
+    await user.click(userChip);
+
+    expect(assistantApi.askQuestion).toHaveBeenLastCalledWith('proj-1', {
+      question: 'User',
+      mode: 'hybrid',
+      conversation_id: 'conv-clarify',
+    });
+    expect(await screen.findByText(/top user contributor: larshelge/i)).toBeInTheDocument();
+  });
+
+  it('renders formatted markdown, loading skeleton, and bundled GitHub source links cleanly', async () => {
+    const user = userEvent.setup();
+    let resolveAsk;
+    assistantApi.askQuestion.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveAsk = resolve;
+        })
+    );
+
+    renderChatRoute('proj-1');
+    const textarea = await screen.findByLabelText(/project question/i);
+    await user.type(textarea, 'Who are the top contributors?');
+    await user.click(screen.getByRole('button', { name: /ask assistant/i }));
+
+    // Professional loading skeleton appears while awaiting response
+    expect(await screen.findByRole('status', { name: /analyzing project sources/i })).toBeInTheDocument();
+
+    resolveAsk({
+      conversation: {
+        id: 'conv-ui',
+        project_id: 'proj-1',
+        title: 'Who are the top contributors?',
+      },
+      user_message: {
+        id: 'msg-u-ui',
+        role: 'user',
+        content: 'Who are the top contributors?',
+      },
+      assistant_message: {
+        id: 'msg-a-ui',
+        role: 'assistant',
+        content:
+          '**Top contributors**\n\n- **larshelge** — 3,288 contributions [C1]\n- **zubaira** — 791 contributions [C2]',
+        evidence_status: 'grounded',
+        suggested_replies: [],
+        citations: [
+          {
+            label: 'C1',
+            chunk_id: 'chunk-ins-1',
+            file_path: 'github/REPOSITORY_INSIGHTS.md',
+            start_line: 10,
+            end_line: 20,
+            language: 'markdown',
+            github_url: 'https://github.com/dhis2/dhis2-core',
+            referenced_in_answer: true,
+          },
+          {
+            label: 'C2',
+            chunk_id: 'chunk-ins-2',
+            file_path: 'github/REPOSITORY_INSIGHTS.md',
+            start_line: 21,
+            end_line: 35,
+            language: 'markdown',
+            github_url: 'https://github.com/dhis2/dhis2-core',
+            referenced_in_answer: true,
+          },
+          {
+            label: 'C3',
+            chunk_id: 'chunk-noise-1',
+            file_path: '.mailmap',
+            start_line: 1,
+            end_line: 10,
+            language: 'text',
+            github_url: 'https://github.com/dhis2/dhis2-core/blob/master/.mailmap#L1-L10',
+            referenced_in_answer: false,
+          },
+        ],
+      },
+    });
+
+    // Formatted bold text without raw ** markers
+    expect(await screen.findByText('larshelge')).toBeInTheDocument();
+    expect(screen.queryByText(/\*\*larshelge\*\*/)).not.toBeInTheDocument();
+
+    // C1 and C2 from the same source are bundled into 1 cited source row with direct GitHub link
+    expect(screen.getByText(/cited sources \(1\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/\[C1, C2\]/)).toBeInTheDocument();
+
+    const ghLink = screen.getByRole('link', { name: /^github$/i });
+    expect(ghLink).toHaveAttribute('href', 'https://github.com/dhis2/dhis2-core');
+    expect(ghLink).toHaveAttribute('target', '_blank');
+
+    // Unreferenced chunk C3 is collapsed until expanded
+    expect(screen.queryByText('.mailmap:1-10')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /\+ 1 additional context source/i }));
+    expect(await screen.findByText('.mailmap:1-10')).toBeInTheDocument();
+  });
 });

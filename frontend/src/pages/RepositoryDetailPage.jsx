@@ -21,11 +21,7 @@ export function RepositoryDetailPage() {
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
 
-  const isBackgroundRunning = Boolean(
-    repository?.is_job_active &&
-      (repository?.connection_status === 'syncing' ||
-        repository?.sync_progress?.stage === 'indexing_vectors')
-  );
+  const isBackgroundRunning = Boolean(repository?.is_job_active);
   const shouldPoll = Boolean(indexing || syncing || isBackgroundRunning);
 
   useEffect(() => {
@@ -49,11 +45,7 @@ export function RepositoryDetailPage() {
         if (vectorStats) {
           setIndexStatus(vectorStats);
         }
-        const stillActive = Boolean(
-          repoData.is_job_active &&
-            (repoData.connection_status === 'syncing' ||
-              repoData.sync_progress?.stage === 'indexing_vectors')
-        );
+        const stillActive = Boolean(repoData.is_job_active);
         if (!stillActive) {
           setSyncing(false);
           setIndexing(false);
@@ -67,6 +59,7 @@ export function RepositoryDetailPage() {
           }
           return;
         }
+        setSuccess('');
       } catch {
         // Ignore transient polling failures.
       }

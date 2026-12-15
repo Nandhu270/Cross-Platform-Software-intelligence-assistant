@@ -3,6 +3,9 @@
 from rest_framework import serializers
 
 from apps.assistant.models import ChatMessage, Conversation
+from apps.ingestion.models import Repository
+from core.rag.clarification import extract_suggested_replies
+from core.rag.context_builder import enrich_citations_with_github_urls
 
 
 class ProjectChatRequestSerializer(serializers.Serializer):
@@ -24,6 +27,37 @@ class ProjectChatRequestSerializer(serializers.Serializer):
 class ChatMessageSerializer(serializers.ModelSerializer):
     """Serialize a stored user or assistant message including verified citations."""
 
+    suggested_replies = serializers.SerializerMethodField()
+
+    def get_suggested_replies(self, obj: ChatMessage) -> list[str]:
+        if getattr(obj, "role", "") != "assistant":
+            return []
+        return extract_suggested_replies(getattr(obj, "content", ""))
+
+    def _resolve_repo_map(self, obj: ChatMessage) -> dict[str, tuple[str, str]]:
+        cache = self.context.setdefault("_repo_map_cache", {})
+        project_id = getattr(obj.conversation, "project_id", None)
+        if not project_id:
+            return {}
+        key = str(project_id)
+        if key not in cache:
+            cache[key] = {
+                str(repo.id): (repo.repository_url, repo.default_branch)
+                for repo in Repository.objects.filter(project_id=project_id).only(
+                    "id", "repository_url", "default_branch"
+                )
+            }
+        return cache[key]
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        citations = data.get("citations") or []
+        if citations and getattr(instance, "role", "") == "assistant":
+            repo_map = self._resolve_repo_map(instance)
+            if repo_map:
+                data["citations"] = enrich_citations_with_github_urls(citations, repo_map)
+        return data
+
     class Meta:
         model = ChatMessage
         fields = [
@@ -32,6 +66,7 @@ class ChatMessageSerializer(serializers.ModelSerializer):
             "content",
             "citations",
             "evidence_status",
+            "suggested_replies",
             "model_used",
             "provider",
             "token_usage",

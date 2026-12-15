@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { assistantApi } from '../api/assistantApi';
 import { projectApi } from '../api/projectApi';
+import { AssistantLoadingSkeleton } from '../components/assistant/AssistantLoadingSkeleton';
 import { ChatMessageBubble } from '../components/assistant/ChatMessageBubble';
 import { Alert } from '../components/common/Alert';
 import { LoadingSpinner } from '../components/common/LoadingSpinner';
@@ -24,6 +25,7 @@ export function ProjectChatPage() {
   const [loadingConversation, setLoadingConversation] = useState(false);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState('');
+  const bottomRef = useRef(null);
 
   const loadWorkspace = useCallback(async () => {
     setLoadingPage(true);
@@ -45,6 +47,10 @@ export function ProjectChatPage() {
   useEffect(() => {
     loadWorkspace();
   }, [loadWorkspace]);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'end' });
+  }, [messages.length, sending]);
 
   async function handleSelectConversation(conversationId) {
     setActiveConversationId(conversationId);
@@ -80,9 +86,8 @@ export function ProjectChatPage() {
     }
   }
 
-  async function handleSubmit(event) {
-    event.preventDefault();
-    const trimmed = question.trim();
+  async function sendQuestion(rawText) {
+    const trimmed = String(rawText || '').trim();
     if (!trimmed) {
       setError('Please enter a question about this project.');
       return;
@@ -108,6 +113,20 @@ export function ProjectChatPage() {
       setError(extractApiError(err).message);
     } finally {
       setSending(false);
+    }
+  }
+
+  async function handleSubmit(event) {
+    event.preventDefault();
+    await sendQuestion(question);
+  }
+
+  function handleTextareaKeyDown(event) {
+    if (event.key === 'Enter' && !event.shiftKey) {
+      event.preventDefault();
+      if (!sending) {
+        sendQuestion(question);
+      }
     }
   }
 
@@ -219,28 +238,57 @@ export function ProjectChatPage() {
             )}
           </aside>
 
-          <section className="flex min-h-[540px] flex-col justify-between rounded-2xl border border-slate-800 bg-slate-900/70 p-5">
+          <section className="flex min-h-[580px] flex-col justify-between rounded-2xl border border-slate-800 bg-slate-900/70 p-5 shadow-xl shadow-black/20">
             <div className="space-y-4 overflow-y-auto pr-1">
               {loadingConversation ? (
-                <LoadingSpinner label="Loading conversation..." />
+                <div className="space-y-4">
+                  <AssistantLoadingSkeleton label="Loading conversation history..." />
+                </div>
               ) : messages.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-slate-700 bg-slate-950/50 p-8 text-center space-y-2">
-                  <p className="text-sm font-medium text-slate-200">
-                    Ask a question about indexed code or documentation in {project.name}
-                  </p>
-                  <p className="text-xs text-slate-400">
-                    Retrieval searches Qdrant strictly inside this project, cites retrieved file paths and line ranges, and reports when context is insufficient.
-                  </p>
+                <div className="rounded-2xl border border-dashed border-slate-700/80 bg-slate-950/50 p-8 text-center space-y-4">
+                  <div className="mx-auto flex h-10 w-10 items-center justify-center rounded-xl border border-indigo-500/40 bg-indigo-500/15 text-sm font-bold text-indigo-300">
+                    AI
+                  </div>
+                  <div className="space-y-1.5">
+                    <p className="text-sm font-semibold text-slate-100">
+                      Ask anything about code, PRs, commits, or architecture in {project.name}
+                    </p>
+                    <p className="mx-auto max-w-xl text-xs text-slate-400">
+                      Answers are strictly grounded in indexed sources and repository metadata, with direct GitHub links and interactive clarification when questions have multiple options.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap justify-center gap-2 pt-1">
+                    {[
+                      'What languages and architecture does this project use?',
+                      'Summarize the most recently merged pull request',
+                      'Who are the top contributors?',
+                    ].map((starter) => (
+                      <button
+                        key={starter}
+                        type="button"
+                        disabled={sending}
+                        onClick={() => sendQuestion(starter)}
+                        className="rounded-xl border border-slate-800 bg-slate-900/80 px-3 py-1.5 text-xs text-slate-300 hover:border-indigo-500/50 hover:text-indigo-200 disabled:opacity-50 transition"
+                      >
+                        {starter}
+                      </button>
+                    ))}
+                  </div>
                 </div>
               ) : (
-                messages.map((msg) => <ChatMessageBubble key={msg.id} message={msg} />)
+                messages.map((msg, idx) => (
+                  <ChatMessageBubble
+                    key={msg.id}
+                    message={msg}
+                    showQuickReplies={idx === messages.length - 1}
+                    onQuickReply={sendQuestion}
+                    disabled={sending}
+                  />
+                ))
               )}
 
-              {sending && (
-                <div className="rounded-xl border border-indigo-500/30 bg-indigo-950/20 p-4">
-                  <LoadingSpinner label="Retrieving chunks and generating grounded answer..." />
-                </div>
-              )}
+              {sending && <AssistantLoadingSkeleton />}
+              <div ref={bottomRef} />
             </div>
 
             <form
@@ -281,9 +329,10 @@ export function ProjectChatPage() {
                 <textarea
                   rows={2}
                   aria-label="Project question"
-                  placeholder="Ask how authentication, parsing, or API endpoints are implemented in this project..."
+                  placeholder="Ask how authentication, parsing, PRs, or contributors work in this project... (Enter to send, Shift+Enter for new line)"
                   value={question}
                   onChange={(e) => setQuestion(e.target.value)}
+                  onKeyDown={handleTextareaKeyDown}
                   disabled={sending}
                   className="flex-1 rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-slate-100 placeholder-slate-500 focus:border-indigo-500 focus:outline-none"
                 />

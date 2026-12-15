@@ -44,9 +44,17 @@ def normalize_commit_payload(
     branch: str = "",
     detail_item: dict | None = None,
     max_files: int = 20,
-    max_patch_chars: int = 1500,
+    max_patch_chars: int | None = None,
 ) -> dict:
     """Normalize a commit summary + optional detailed file diffs into canonical CommitRecordParser JSON."""
+    patch_limit = max(
+        500,
+        int(
+            max_patch_chars
+            if max_patch_chars is not None
+            else getattr(settings, "INGESTION_GITHUB_MAX_PATCH_CHARS", 6000)
+        ),
+    )
     raw_files = (
         (detail_item or {}).get("files")
         or commit_item.get("files")
@@ -65,7 +73,7 @@ def normalize_commit_payload(
                 "status": str(f.get("status") or "modified"),
                 "additions": int(f.get("additions") or 0),
                 "deletions": int(f.get("deletions") or 0),
-                "patch": str(f.get("patch") or "")[:max_patch_chars],
+                "patch": str(f.get("patch") or "")[:patch_limit],
             }
         )
     merged = {**commit_item, **(detail_item or {})}
@@ -83,10 +91,18 @@ def normalize_pr_payload(
     review_comments: list[dict] | None = None,
     issue_comments: list[dict] | None = None,
     max_files: int = 25,
-    max_patch_chars: int = 1500,
+    max_patch_chars: int | None = None,
     max_comments: int = 20,
 ) -> dict:
     """Normalize a PR record with changed file patches and flattened review/discussion comments."""
+    patch_limit = max(
+        500,
+        int(
+            max_patch_chars
+            if max_patch_chars is not None
+            else getattr(settings, "INGESTION_GITHUB_MAX_PATCH_CHARS", 6000)
+        ),
+    )
     compact_files = []
     for f in (files if files is not None else pr_item.get("changed_files") or [])[:max_files]:
         if not isinstance(f, dict):
@@ -100,7 +116,7 @@ def normalize_pr_payload(
                 "status": str(f.get("status") or "modified"),
                 "additions": int(f.get("additions") or 0),
                 "deletions": int(f.get("deletions") or 0),
-                "patch": str(f.get("patch") or "")[:max_patch_chars],
+                "patch": str(f.get("patch") or "")[:patch_limit],
             }
         )
 
@@ -298,8 +314,9 @@ def _build_insights_markdown(
             lines.append(f"- {item['language']}: {item['percentage']}% ({item['bytes']} bytes)")
     if contributors:
         lines.append("\n## Top Contributors")
-        for c in contributors[:15]:
-            lines.append(f"- {c['login']}: {c['contributions']} contributions")
+        for c in contributors[:20]:
+            ctype = str(c.get("type") or "User")
+            lines.append(f"- {c['login']} ({ctype}): {c['contributions']} contributions")
     if workflow_runs:
         lines.append("\n## Recent GitHub Actions CI Runs")
         for run in workflow_runs[:10]:
@@ -384,7 +401,7 @@ def sync_github_engineering_context(
     releases = _safe_list_call(client.list_releases, owner, repo, max_items=max_releases)
     raw_languages = _safe_dict_call(client.get_languages, owner, repo)
     languages = _format_languages_breakdown(raw_languages)
-    contributors = _safe_list_call(client.list_contributors, owner, repo, max_items=20)
+    contributors = _safe_list_call(client.list_contributors, owner, repo, max_items=30)
     workflow_runs = _safe_list_call(client.list_workflow_runs, owner, repo, max_items=10)
 
     commits_ingested = 0

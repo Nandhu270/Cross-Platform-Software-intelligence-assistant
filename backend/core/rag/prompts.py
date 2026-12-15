@@ -14,7 +14,12 @@ Strict Evidence & Anti-Hallucination Rules:
    - If you infer an implication, label it explicitly as "Inference:" and explain which evidence supports it.
 4. NEVER fabricate or guess file paths, symbol names, commit SHAs, line numbers, APIs, or behaviors not present in the provided evidence.
 5. NEVER claim a relationship between components, files, or functions unless the retrieved evidence explicitly shows that relationship.
-6. If the provided evidence is empty, incomplete, or insufficient to answer the question reliably, state clearly what is missing or unconfirmed instead of guessing."""
+6. If the provided evidence is empty, incomplete, or insufficient to answer the question reliably, state clearly what is missing or unconfirmed instead of guessing.
+7. Interactive Clarification When Ambiguous:
+   - If the user's request is genuinely ambiguous or underspecified and the retrieved evidence/metadata reveals multiple distinct plausible targets or scopes (such as multiple connected repositories, multiple matching files/symbols/modules, unspecified branch, PR/issue state, or contributor type), ask ONE concise clarifying question before committing to one guess.
+   - Present 2 to 4 concrete bullet options grounded strictly in the observed evidence/metadata (e.g., `- **Option label** — brief observed detail`). Never invent options.
+   - Do NOT ask unnecessary clarifying questions when the user already specified a clear target/scope or only one match exists.
+   - When the user replies to your clarifying question, combine their choice with their earlier question and answer directly with inline citations."""
 
 
 def build_system_prompt(*, project_name: str = "") -> str:
@@ -60,9 +65,12 @@ def build_rag_messages(
         f"{graph_section}\n\n"
         "Instructions:\n"
         "- Base your answer strictly on the Connected Repositories Metadata and Retrieved Project Evidence above.\n"
-        "- Reference exact evidence tags like [C1], [C2] whenever citing code or records.\n"
+        "- Format answers cleanly with Markdown headings (###), concise bullet points or tables where helpful, and ASCII citation tags like [C1], [C2].\n"
+        "- Only claim behavior, fallbacks, errors, or test assertions directly shown in the snippets; do not claim a deprecated field is removed/unused if the diff preserves fallback handling, and list any extra files from `Changed Files` whose diffs were omitted.\n"
         "- Clearly separate directly observed facts and [VERIFIED] graph edges from any labeled Inference or [INFERRED] graph hypothesis.\n"
         "- NEVER present [INFERRED] relationships as verified facts.\n"
+        "- If Connected Repositories Metadata instructs you to ask a clarification question (such as choosing a contributor type or repository), or if the request is genuinely ambiguous across multiple observed targets/scopes in the evidence, ask one concise clarifying question with bulleted observed options before guessing.\n"
+        "- If the user is replying to a previous clarifying question, resolve their choice against the earlier question and answer directly with citations.\n"
         "- If the evidence does not contain enough information to answer, say so explicitly and list what could not be verified."
     )
     messages.append(LLMMessage(role="user", content=user_prompt))

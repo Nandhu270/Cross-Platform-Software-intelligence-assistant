@@ -7,6 +7,7 @@ import pytest
 from django.conf import settings
 
 from core.rag.context_builder import (
+    build_github_citation_url,
     construct_grounded_context,
     deduplicate_retrieved_chunks,
     extract_referenced_citations,
@@ -19,6 +20,11 @@ from core.rag.llm_interface import (
     LLMMessage,
     LLMRateLimitError,
     LLMUnsupportedModelError,
+)
+from core.rag.clarification import (
+    build_followup_retrieval_query,
+    extract_suggested_replies,
+    is_clarification_followup,
 )
 from core.rag.prompts import build_rag_messages
 
@@ -183,6 +189,72 @@ def test_deduplication_grounded_context_and_citations():
     assert citations[0]["file_path"] == "src/auth.py"
 
 
+def test_deduplication_preserves_multi_part_pr_chunks_sharing_file_and_line():
+    pr_hits = [
+        {
+            "id": "pr-comment",
+            "score": 0.89,
+            "payload": {
+                "chunk_id": "pr-comment",
+                "document_type": "pull_request",
+                "file_path": "github/pulls/PR-26573.json",
+                "start_line": 1,
+                "end_line": 1,
+                "content": "PR #26573 review comment by sonarqubecloud[bot]",
+            },
+        },
+        {
+            "id": "pr-overview",
+            "score": 0.99,
+            "payload": {
+                "chunk_id": "pr-overview",
+                "document_type": "pull_request",
+                "file_path": "github/pulls/PR-26573.json",
+                "start_line": 1,
+                "end_line": 1,
+                "content": "Pull Request #26573: fix duplicate multipart forwarding\nTimestamps: created=2026-12-04T13:38:37Z, merged=2026-12-08T07:40:40Z",
+            },
+        },
+        {
+            "id": "pr-diff-2",
+            "score": 0.97,
+            "payload": {
+                "chunk_id": "pr-diff-2",
+                "document_type": "pull_request",
+                "file_path": "github/pulls/PR-26573.json",
+                "start_line": 1,
+                "end_line": 12,
+                "content": "Removed duplicate getFileMap() loop",
+            },
+        },
+    ]
+    deduped = deduplicate_retrieved_chunks(pr_hits, min_score=0.0, max_chunks=8)
+    assert [d["payload"]["chunk_id"] for d in deduped] == [
+        "pr-overview",
+        "pr-diff-2",
+        "pr-comment",
+    ]
+
+    # Single oversized chunk is cleanly truncated rather than overflowing max_context_chars
+    oversized = [
+        {
+            "id": "big-1",
+            "score": 0.9,
+            "payload": {
+                "chunk_id": "big-1",
+                "file_path": "src/big.java",
+                "start_line": 1,
+                "end_line": 50,
+                "language": "java",
+                "content": "A" * 2000,
+            },
+        }
+    ]
+    bounded_ctx = construct_grounded_context(oversized, max_context_chars=600)
+    assert len(bounded_ctx.context_text) <= 650
+    assert "... [truncated]" in bounded_ctx.context_text
+
+
 def test_prompt_enforces_grounding_and_distinguishes_inference():
     msgs = build_rag_messages(
         question="How does auth work?",
@@ -194,8 +266,86 @@ def test_prompt_enforces_grounding_and_distinguishes_inference():
     assert "NEVER fabricate" in msgs[0].content
     assert "Distinguish" in msgs[0].content or "distinguish observed facts from any inference" in msgs[0].content
     assert "Active project scope: GridLink" in msgs[0].content
+    assert "Interactive Clarification When Ambiguous" in msgs[0].content
     assert msgs[1].role == "user" and msgs[1].content == "Hi"
     assert "Insufficient" in msgs[2].content or "does not contain enough information" in msgs[2].content
+
+
+def test_clarification_extraction_and_followup_detection():
+    clarify_msg = (
+        "Which contributor type would you like to see?\n"
+        "- **User** — human contributors only\n"
+        "- **Bot** — automated bot accounts\n"
+        "- **All** — both combined"
+    )
+    assert extract_suggested_replies(clarify_msg) == ["User", "Bot", "All"]
+
+    # Non-clarification or code-containing answers must not emit fake quick replies
+    assert extract_suggested_replies("Observed in [C1]:\n```python\n- a\n- b\n```") == []
+    assert extract_suggested_replies("Here are two files:\n- `a.py`\n- `b.py`") == []
+
+    history = [
+        {"role": "user", "content": "Explain how validation works"},
+        {
+            "role": "assistant",
+            "content": (
+                "Which module did you mean?\n"
+                "1. `auth/validators.py` — login validation\n"
+                "2. `billing/validators.py` — invoice validation"
+            ),
+        },
+    ]
+    is_fu, prev_q, _ = is_clarification_followup("2", history)
+    assert is_fu is True
+    assert prev_q == "Explain how validation works"
+    enriched = build_followup_retrieval_query("2", prev_q, history[1]["content"])
+    assert "billing/validators.py" in enriched and "Explain how validation works" in enriched
+
+    # Unrelated full standalone question should NOT be treated as a clarification reply
+    is_fu_unrelated, _, _ = is_clarification_followup(
+        "How does the Qdrant indexing pipeline delete stale chunks?",
+        history,
+    )
+    assert is_fu_unrelated is False
+
+
+def test_github_citation_url_builder_and_fullwidth_citation_detection():
+    code_url = build_github_citation_url(
+        {
+            "file_path": "dhis-2/src/Main.java",
+            "start_line": 12,
+            "end_line": 25,
+            "source_commit_sha": "deadbeef1234",
+        },
+        "https://github.com/dhis2/dhis2-core",
+        default_branch="master",
+    )
+    assert code_url == "https://github.com/dhis2/dhis2-core/blob/deadbeef1234/dhis-2/src/Main.java#L12-L25"
+
+    pr_url = build_github_citation_url(
+        {"file_path": "github/pulls/PR-26573.json"},
+        "https://github.com/dhis2/dhis2-core",
+    )
+    assert pr_url == "https://github.com/dhis2/dhis2-core/pull/26573"
+
+    # Full-width【C1】brackets should also mark referenced_in_answer=True
+    ctx = construct_grounded_context(
+        [
+            {
+                "id": "p1",
+                "score": 0.9,
+                "payload": {
+                    "chunk_id": "c1",
+                    "file_path": "src/a.py",
+                    "start_line": 1,
+                    "end_line": 5,
+                    "content": "def a(): pass",
+                },
+            }
+        ]
+    )
+    citations = extract_referenced_citations("Observed in 【C1】.", ctx.evidences)
+    assert citations[0]["referenced_in_answer"] is True
 
 
 @pytest.mark.skipif(not RUN_LIVE_GROQ_TESTS, reason="Live Groq tests run only when RUN_LIVE_GROQ_TESTS=1")
