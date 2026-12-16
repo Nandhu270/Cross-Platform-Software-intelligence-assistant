@@ -8,9 +8,20 @@ from django.db.models import Count
 from rest_framework import status
 
 from apps.assistant.models import ChatMessage, Conversation, EvidenceStatus, MessageRole
+from apps.assistant.services.conversation_context_service import (
+    _find_cached_snippet_for_target,
+    extract_active_conversation_context,
+    extract_line_ranges,
+    has_anaphoric_or_followup_reference,
+    resolve_line_range_evidence,
+)
 from apps.assistant.services.github_ondemand_service import (
+    _extract_intents,
     expand_targeted_file_chunks,
+    fetch_full_file_source_for_chat,
     lookup_and_cache_github_evidence,
+    resolve_file_targets_from_conversation,
+    wants_full_code_display,
 )
 from apps.ingestion.models import Repository
 from apps.knowledge_base.services import hybrid_search_service
@@ -324,6 +335,7 @@ def _build_repository_context_text(
     original_contributor_question: str = "",
     followup_resolution: tuple[str, str, str] | None = None,
     question_for_scope_check: str = "",
+    compact_for_targeted_file: bool = False,
 ) -> str:
     """Format verified GitHub repository & branch head metadata for grounded RAG prompts."""
     repos = list(
@@ -353,6 +365,9 @@ def _build_repository_context_text(
             lines.append(f"  Latest commit message: {first_msg}")
         if repo.last_synced_at:
             lines.append(f"  Last synced at (UTC): {repo.last_synced_at.isoformat()}")
+        if compact_for_targeted_file:
+            blocks.append("\n".join(lines))
+            continue
         if meta.get("description"):
             lines.append(f"  Description: {meta['description'][:300]}")
         stat_parts = []
@@ -568,7 +583,7 @@ def _build_budgeted_rag_request(
         + len(repo_text)
         + len(graph_text)
         + sum(len(t["content"]) for t in trimmed_history)
-        + 1600
+        + 2700
     )
     total_char_cap = max(2200, max_prompt_tokens * 3)
     context_budget = min(
@@ -599,12 +614,14 @@ def _build_budgeted_rag_request(
             repository_context_text=repo_text,
         )
 
-    if _estimate_prompt_tokens(messages) > max_prompt_tokens:
-        tighter_budget = min(max_context_chars, max(600, len(grounded.context_text) // 2))
+    est_after_history = _estimate_prompt_tokens(messages)
+    if est_after_history > max_prompt_tokens:
+        graph_text = _trim_graph_context(graph_text, max_chars=900)
+        excess_chars = (est_after_history - max_prompt_tokens) * 3 + 180
+        tighter_budget = min(max_context_chars, max(600, len(grounded.context_text) - excess_chars))
         grounded = construct_grounded_context(
             deduped_chunks, max_context_chars=tighter_budget
         )
-        graph_text = _trim_graph_context(graph_text, max_chars=1200)
         messages = build_rag_messages(
             question=question,
             context_text=grounded.context_text,
@@ -705,6 +722,94 @@ def process_project_query(
     else:
         retrieval_query = normalized_question
 
+    is_code_view_request = wants_full_code_display(normalized_question)
+    active_ctx = extract_active_conversation_context(conversation)
+    line_ranges = extract_line_ranges(normalized_question)
+    q_intents = _extract_intents(normalized_question)
+    explicit_file_targets = [*q_intents["file_paths"], *q_intents["bare_filenames"]]
+    has_explicit_entity = bool(
+        explicit_file_targets
+        or q_intents["pr_numbers"]
+        or q_intents["issue_numbers"]
+        or q_intents["shas"]
+        or q_intents["branches"]
+    )
+    is_repo_wide_query = bool(
+        is_direct_contrib_q
+        or is_contrib_followup
+        or q_intents["wants_ci"]
+        or q_intents["wants_security"]
+        or q_intents["wants_collaborators"]
+        or re.search(
+            r"\b(languages?|latest\s+commit|last\s+commit|recent\s+prs?|recent\s+pull\s+requests?|"
+            r"branches|releases|contributors?|top\s+authors?)\b",
+            normalized_question,
+            re.IGNORECASE,
+        )
+    )
+    is_anaphoric = has_anaphoric_or_followup_reference(normalized_question)
+    is_short_contextual_followup = (
+        not has_explicit_entity
+        and not is_repo_wide_query
+        and not is_general_followup
+        and len(normalized_question.split()) <= 10
+        and bool(
+            active_ctx["file_paths"]
+            or active_ctx["pr_numbers"]
+            or active_ctx["issue_numbers"]
+            or active_ctx["shas"]
+        )
+    )
+    carry_active_context = bool(is_anaphoric or is_code_view_request or is_short_contextual_followup)
+    carried_subject_notes: list[str] = []
+
+    primary_subject = active_ctx.get("primary_subject")
+    prefer_non_file_subject = (
+        isinstance(primary_subject, tuple)
+        and primary_subject[0] in {"pr", "issue", "commit"}
+        and not line_ranges
+    )
+
+    if explicit_file_targets:
+        resolved_file_targets = explicit_file_targets
+    elif (
+        carry_active_context
+        and active_ctx["file_paths"]
+        and not has_explicit_entity
+        and not prefer_non_file_subject
+    ):
+        resolved_file_targets = active_ctx["file_paths"][:1]
+        carried_subject_notes.append(f"Active file in conversation: {resolved_file_targets[0]}")
+    else:
+        resolved_file_targets = (
+            resolve_file_targets_from_conversation(retrieval_query, conversation=conversation)
+            if is_code_view_request
+            else []
+        )
+
+    if resolved_file_targets and carry_active_context:
+        for tgt in resolved_file_targets:
+            if tgt.lower() not in retrieval_query.lower():
+                retrieval_query = f"{retrieval_query} {tgt}".strip()
+    elif carry_active_context and not has_explicit_entity:
+        if active_ctx["pr_numbers"]:
+            pr_tag = f"PR #{active_ctx['pr_numbers'][0]}"
+            if pr_tag.lower() not in retrieval_query.lower():
+                retrieval_query = f"{retrieval_query} {pr_tag}".strip()
+            carried_subject_notes.append(f"Active PR in conversation: {pr_tag}")
+        elif active_ctx["issue_numbers"]:
+            iss_tag = f"Issue #{active_ctx['issue_numbers'][0]}"
+            if iss_tag.lower() not in retrieval_query.lower():
+                retrieval_query = f"{retrieval_query} {iss_tag}".strip()
+            carried_subject_notes.append(f"Active Issue in conversation: {iss_tag}")
+        elif active_ctx["shas"]:
+            sha_tag = active_ctx["shas"][0]
+            if sha_tag.lower() not in retrieval_query.lower():
+                retrieval_query = f"{retrieval_query} {sha_tag}".strip()
+            carried_subject_notes.append(f"Active commit in conversation: {sha_tag}")
+
+    code_targets = resolved_file_targets if is_code_view_request else []
+
     effective_top_k = top_k or getattr(settings, "RAG_TOP_K", 8)
     min_score = getattr(settings, "RAG_MIN_SCORE", 0.0)
     candidate_limit = min(max(effective_top_k * 2, effective_top_k), 40)
@@ -723,6 +828,20 @@ def process_project_query(
     raw_results = list(hybrid_result["vector_results"])
     if not metadata_filters:
         raw_results.extend(hybrid_result["graph_neighbor_chunks"])
+
+    line_hits: list[dict] = []
+    line_code_snippets: list[dict] = []
+    if line_ranges and resolved_file_targets:
+        line_hits, line_code_snippets = resolve_line_range_evidence(
+            user=user,
+            project=project,
+            file_targets=resolved_file_targets,
+            line_ranges=line_ranges,
+            active_ctx=active_ctx,
+            wants_code_viewer=is_code_view_request,
+        )
+        if line_hits:
+            raw_results.extend(line_hits)
 
     file_hits, file_notes, matched_file_targets = expand_targeted_file_chunks(
         project=project,
@@ -746,8 +865,37 @@ def process_project_query(
     if on_demand_hits:
         raw_results.extend(on_demand_hits)
 
-    combined_notes = [*file_notes, *on_demand_notes]
-    extra_hits_count = len(file_hits) + len(on_demand_hits)
+    code_snippets: list[dict] = []
+    if is_code_view_request and line_code_snippets:
+        code_snippets = line_code_snippets
+    elif is_code_view_request and code_targets:
+        reused_full: list[dict] = []
+        missing_targets: list[str] = []
+        for tgt in code_targets[:2]:
+            cached = _find_cached_snippet_for_target(tgt, active_ctx.get("cached_snippets") or {})
+            if cached and int(cached.get("start_line") or 1) == 1 and not cached.get("truncated"):
+                reused_full.append(cached)
+            else:
+                missing_targets.append(tgt)
+        fetched_full = (
+            fetch_full_file_source_for_chat(
+                user=user,
+                project=project,
+                targets=missing_targets,
+            )
+            if missing_targets
+            else []
+        )
+        code_snippets = [*reused_full, *fetched_full][:2]
+
+    is_file_focused = bool(
+        (matched_file_targets or line_hits or (is_code_view_request and code_snippets))
+        and not is_direct_contrib_q
+        and not is_contrib_followup
+    )
+
+    combined_notes = [*carried_subject_notes, *file_notes, *on_demand_notes]
+    extra_hits_count = len(line_hits) + len(file_hits) + len(on_demand_hits)
     dedup_max_chunks = (
         max(effective_top_k, min(40, extra_hits_count + 4))
         if extra_hits_count > 0
@@ -760,6 +908,8 @@ def process_project_query(
     )
     graph_context = hybrid_result["graph_context"]
     graph_context_text = format_graph_context_text(graph_context)
+    if is_file_focused:
+        graph_context_text = _trim_graph_context(graph_context_text, max_chars=900)
     repository_context_text = _build_repository_context_text(
         project,
         selected_contributor_type=requested_contrib_type if (is_direct_contrib_q or is_contrib_followup) else None,
@@ -771,7 +921,19 @@ def process_project_query(
             else None
         ),
         question_for_scope_check=retrieval_query,
+        compact_for_targeted_file=is_file_focused,
     )
+    if code_snippets:
+        attached_desc = ", ".join(
+            f"{s['file_path']} ({s['shown_line_count']}/{s['line_count']} lines)"
+            for s in code_snippets
+        )
+        repository_context_text = (
+            f"{repository_context_text}\n\n"
+            "Full Source Code Viewer Attached:\n"
+            f"- The complete source code for {attached_desc} is attached directly in the scrollable code viewer below your answer.\n"
+            "- Provide a concise, grounded summary and highlight key parts with inline [C#] citations; do NOT manually re-type or omit lines with '...'."
+        ).strip()
     if combined_notes:
         notes_block = "\n".join(f"- {note}" for note in combined_notes)
         repository_context_text = (
@@ -864,6 +1026,7 @@ def process_project_query(
             role=MessageRole.ASSISTANT,
             content=llm_response.content,
             citations=citations,
+            code_snippets=code_snippets,
             evidence_status=evidence_status,
             model_used=llm_response.model,
             provider=llm_response.provider,

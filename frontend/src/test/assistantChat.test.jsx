@@ -321,7 +321,7 @@ describe('Phase 7 Frontend Project AI Chat & Citations', () => {
         id: 'msg-a-ui',
         role: 'assistant',
         content:
-          '**Top contributors**\n\n- **larshelge** — 3,288 contributions [C1]\n- **zubaira** — 791 contributions [C2]',
+          '**Top contributors**\n\n- **larshelge** — 3,288 contributions [C1]\n- **zubaira** — 791 contributions [C2]\n\n| Section | Key Details |\n|---|---|\n| Fields | - layout (Layout)<br>- items (List\\<DashboardItem\\>)<br>- embedded (EmbeddedDashboard) |',
         evidence_status: 'grounded',
         suggested_replies: [],
         citations: [
@@ -359,9 +359,13 @@ describe('Phase 7 Frontend Project AI Chat & Citations', () => {
       },
     });
 
-    // Formatted bold text without raw ** markers
+    // Formatted bold text without raw ** markers and <br> converted cleanly inside tables
     expect(await screen.findByText('larshelge')).toBeInTheDocument();
     expect(screen.queryByText(/\*\*larshelge\*\*/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/<br>/)).not.toBeInTheDocument();
+    expect(screen.getByText(/- layout \(Layout\)/)).toBeInTheDocument();
+    expect(screen.getByText(/- items \(List<DashboardItem>\)/)).toBeInTheDocument();
+    expect(screen.getByText(/- embedded \(EmbeddedDashboard\)/)).toBeInTheDocument();
 
     // C1 and C2 from the same source are bundled into 1 cited source row with direct GitHub link
     expect(screen.getByText(/cited sources \(1\)/i)).toBeInTheDocument();
@@ -375,5 +379,119 @@ describe('Phase 7 Frontend Project AI Chat & Citations', () => {
     expect(screen.queryByText('.mailmap:1-10')).not.toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: /\+ 1 additional context source/i }));
     expect(await screen.findByText('.mailmap:1-10')).toBeInTheDocument();
+  });
+
+  it('renders full retrieved source code inside a scrollable viewer with line numbers', async () => {
+    const user = userEvent.setup();
+    assistantApi.askQuestion.mockResolvedValue({
+      conversation: {
+        id: 'conv-code',
+        project_id: 'proj-1',
+        title: 'Show me the full code of Dashboard.java',
+      },
+      user_message: {
+        id: 'msg-u-code',
+        role: 'user',
+        content: 'Show me the full code of Dashboard.java',
+      },
+      assistant_message: {
+        id: 'msg-a-code',
+        role: 'assistant',
+        content: 'Attached the complete source file for Dashboard.java [C1].',
+        evidence_status: 'grounded',
+        suggested_replies: [],
+        code_snippets: [
+          {
+            file_path: 'dhis-2/dhis-api/src/main/java/org/hisp/dhis/dashboard/Dashboard.java',
+            language: 'java',
+            commit_sha: 'ffb40bcdb7c9',
+            line_count: 4,
+            shown_line_count: 4,
+            truncated: false,
+            source: 'github',
+            github_url:
+              'https://github.com/dhis2/dhis2-core/blob/ffb40bcdb7c9/dhis-2/dhis-api/src/main/java/org/hisp/dhis/dashboard/Dashboard.java',
+            content:
+              'package org.hisp.dhis.dashboard;\nimport jakarta.persistence.Entity;\npublic class Dashboard {\n}',
+          },
+        ],
+        citations: [
+          {
+            label: 'C1',
+            chunk_id: 'c1',
+            file_path: 'dhis-2/dhis-api/src/main/java/org/hisp/dhis/dashboard/Dashboard.java',
+            start_line: 1,
+            end_line: 4,
+            language: 'java',
+            github_url:
+              'https://github.com/dhis2/dhis2-core/blob/ffb40bcdb7c9/dhis-2/dhis-api/src/main/java/org/hisp/dhis/dashboard/Dashboard.java#L1-L4',
+            referenced_in_answer: true,
+          },
+        ],
+      },
+    });
+
+    renderChatRoute('proj-1');
+    const textarea = await screen.findByLabelText(/project question/i);
+    await user.type(textarea, 'Show me the full code of Dashboard.java');
+    await user.click(screen.getByRole('button', { name: /ask assistant/i }));
+
+    const scrollViewer = await screen.findByTestId('scrollable-code-viewer');
+    expect(scrollViewer).toHaveClass('overflow-y-auto', 'overflow-x-auto', 'max-h-[380px]');
+    expect(screen.getByText('4 lines')).toBeInTheDocument();
+    expect(screen.getByText(/import jakarta\.persistence\.Entity;/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /copy code/i })).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /^expand$/i }));
+    expect(scrollViewer).toHaveClass('max-h-[75vh]');
+  });
+
+  it('displays sliced line-range header and offset line numbers for line-range code snippets', async () => {
+    const user = userEvent.setup();
+    assistantApi.askQuestion.mockResolvedValue({
+      conversation: {
+        id: 'conv-slice',
+        project_id: 'proj-1',
+        title: 'Give me lines 367-374',
+      },
+      user_message: {
+        id: 'msg-u-slice',
+        role: 'user',
+        content: 'Give me the code from line no 367 - 374',
+      },
+      assistant_message: {
+        id: 'msg-a-slice',
+        role: 'assistant',
+        content: 'Observed in [C1]: getHref() spans lines 367–374.',
+        evidence_status: 'grounded',
+        suggested_replies: [],
+        code_snippets: [
+          {
+            file_path: 'dhis-2/dhis-api/src/main/java/org/hisp/dhis/dashboard/Dashboard.java',
+            language: 'java',
+            commit_sha: 'ffb40bcdb7c9',
+            start_line: 367,
+            end_line: 368,
+            line_count: 2,
+            shown_line_count: 2,
+            truncated: false,
+            source: 'github',
+            github_url:
+              'https://github.com/dhis2/dhis2-core/blob/ffb40bcdb7c9/dhis-2/dhis-api/src/main/java/org/hisp/dhis/dashboard/Dashboard.java#L367-L368',
+            content: '@Override\npublic String getHref() { return href; }',
+          },
+        ],
+        citations: [],
+      },
+    });
+
+    renderChatRoute('proj-1');
+    const textarea = await screen.findByLabelText(/project question/i);
+    await user.type(textarea, 'Give me the code from line no 367 - 374');
+    await user.click(screen.getByRole('button', { name: /ask assistant/i }));
+
+    expect(await screen.findByText('Lines 367-368 (2)')).toBeInTheDocument();
+    expect(screen.getByText('367')).toBeInTheDocument();
+    expect(screen.getByText('368')).toBeInTheDocument();
   });
 });

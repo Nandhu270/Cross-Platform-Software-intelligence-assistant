@@ -65,6 +65,7 @@ class ChatMessageSerializer(serializers.ModelSerializer):
             "role",
             "content",
             "citations",
+            "code_snippets",
             "evidence_status",
             "suggested_replies",
             "model_used",

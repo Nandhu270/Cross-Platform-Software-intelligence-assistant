@@ -1,16 +1,20 @@
 import { useState } from 'react';
 
 const INLINE_TOKEN_PATTERN =
-  '(\\*\\*[^*\\n]+?\\*\\*|`[^`\\n]+?`|\\[[^\\]\\n]+?\\]\\(https?:\\/\\/[^)\\s]+?\\)|[\\[【]C\\d+[\\]】]|https?:\\/\\/[^\\s<>\\])]+|\\*[^*\\n]+?\\*)';
+  '(<[bB][rR]\\s*\\/?>|\\*\\*[^*\\n]+?\\*\\*|`[^`\\n]+?`|\\[[^\\]\\n]+?\\]\\(https?:\\/\\/[^)\\s]+?\\)|[\\[【]C\\d+[\\]】]|https?:\\/\\/[^\\s<>\\])]+|\\*[^*\\n]+?\\*)';
 
 function normalizeCitationTag(raw) {
   const match = raw.match(/^[\[【](C\d+)[\]】]$/);
   return match ? match[1] : null;
 }
 
+function unescapeMarkdown(str) {
+  return String(str || '').replace(/\\([<>_*[\]])/g, '$1');
+}
+
 function renderInlineTokens(text, citationByLabel = {}, keyPrefix = 'in', depth = 0) {
   if (!text) return null;
-  if (depth > 4) return text;
+  if (depth > 4) return unescapeMarkdown(text);
   const parts = [];
   const regex = new RegExp(INLINE_TOKEN_PATTERN, 'g');
   let lastIndex = 0;
@@ -18,12 +22,14 @@ function renderInlineTokens(text, citationByLabel = {}, keyPrefix = 'in', depth 
 
   while ((match = regex.exec(text)) !== null) {
     if (match.index > lastIndex) {
-      parts.push(text.slice(lastIndex, match.index));
+      parts.push(unescapeMarkdown(text.slice(lastIndex, match.index)));
     }
     const token = match[0];
     const key = `${keyPrefix}-${match.index}`;
 
-    if (token.startsWith('**') && token.endsWith('**') && token.length > 4) {
+    if (/^<[bB][rR]\s*\/?>$/.test(token)) {
+      parts.push(<br key={key} />);
+    } else if (token.startsWith('**') && token.endsWith('**') && token.length > 4) {
       parts.push(
         <strong key={key} className="font-semibold text-white">
           {renderInlineTokens(token.slice(2, -2), citationByLabel, `${key}-b`, depth + 1)}
@@ -33,9 +39,9 @@ function renderInlineTokens(text, citationByLabel = {}, keyPrefix = 'in', depth 
       parts.push(
         <code
           key={key}
-          className="rounded-md border border-slate-700/80 bg-slate-950/90 px-1.5 py-0.5 font-mono text-[12px] text-indigo-200"
+          className="break-words rounded-md border border-slate-700/80 bg-slate-950/90 px-1.5 py-0.5 font-mono text-[12px] text-indigo-200"
         >
-          {token.slice(1, -1)}
+          {unescapeMarkdown(token.slice(1, -1))}
         </code>
       );
     } else if (token.startsWith('[') && token.includes('](') && token.endsWith(')')) {
@@ -105,20 +111,21 @@ function renderInlineTokens(text, citationByLabel = {}, keyPrefix = 'in', depth 
         </em>
       );
     } else {
-      parts.push(token);
+      parts.push(unescapeMarkdown(token));
     }
 
     lastIndex = regex.lastIndex;
   }
 
   if (lastIndex < text.length) {
-    parts.push(text.slice(lastIndex));
+    parts.push(unescapeMarkdown(text.slice(lastIndex)));
   }
   return parts;
 }
 
 function CodeBlock({ language, code }) {
   const [copied, setCopied] = useState(false);
+  const [expanded, setExpanded] = useState(false);
 
   async function handleCopy() {
     try {
@@ -131,20 +138,34 @@ function CodeBlock({ language, code }) {
   }
 
   return (
-    <div className="my-3 overflow-hidden rounded-xl border border-slate-800 bg-slate-950/90">
-      <div className="flex items-center justify-between border-b border-slate-800/90 bg-slate-900/90 px-3.5 py-1.5 text-[11px] text-slate-400">
-        <span className="font-mono uppercase tracking-wider text-slate-300">
-          {language || 'code'}
+    <div className="my-3 min-w-0 overflow-hidden rounded-2xl border border-slate-700/80 bg-slate-950/95 shadow-md">
+      <div className="flex items-center justify-between border-b border-slate-800/90 bg-slate-900/95 px-4 py-2 text-[11px] text-slate-400">
+        <span className="flex items-center gap-2 font-mono uppercase tracking-wider text-slate-300">
+          <span className="text-slate-500">&lt;/&gt;</span>
+          <span>{language || 'code'}</span>
         </span>
-        <button
-          type="button"
-          onClick={handleCopy}
-          className="rounded px-2 py-0.5 text-[11px] font-medium text-slate-300 hover:bg-slate-800 hover:text-white transition"
-        >
-          {copied ? 'Copied' : 'Copy'}
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setExpanded((prev) => !prev)}
+            className="rounded px-2 py-0.5 text-[11px] font-medium text-slate-300 hover:bg-slate-800 hover:text-white transition"
+          >
+            {expanded ? 'Collapse' : 'Expand'}
+          </button>
+          <button
+            type="button"
+            onClick={handleCopy}
+            className="rounded px-2 py-0.5 text-[11px] font-medium text-slate-300 hover:bg-slate-800 hover:text-white transition"
+          >
+            {copied ? 'Copied' : 'Copy'}
+          </button>
+        </div>
       </div>
-      <pre className="overflow-x-auto p-3.5 text-xs leading-relaxed text-slate-200 font-mono">
+      <pre
+        className={`code-scroll overflow-y-auto overflow-x-auto p-4 font-mono text-xs leading-relaxed text-slate-200 ${
+          expanded ? 'max-h-[75vh]' : 'max-h-[360px]'
+        }`}
+      >
         <code>{code}</code>
       </pre>
     </div>
@@ -306,7 +327,7 @@ export function MarkdownRenderer({ content, citations = [] }) {
   const blocks = parseMarkdownBlocks(content);
 
   return (
-    <div className="space-y-3 text-sm leading-relaxed text-slate-200">
+    <div className="min-w-0 space-y-3 break-words text-sm leading-relaxed text-slate-200">
       {blocks.map((block, idx) => {
         if (block.type === 'code') {
           return <CodeBlock key={idx} language={block.language} code={block.code} />;
@@ -343,9 +364,9 @@ export function MarkdownRenderer({ content, citations = [] }) {
           return (
             <div
               key={idx}
-              className="my-2 overflow-x-auto rounded-xl border border-slate-800 bg-slate-950/60"
+              className="code-scroll my-2 min-w-0 max-w-full overflow-x-auto rounded-xl border border-slate-800 bg-slate-950/60"
             >
-              <table className="min-w-full divide-y divide-slate-800 text-left text-xs">
+              <table className="w-full table-auto divide-y divide-slate-800 text-left text-xs">
                 <thead className="bg-slate-900/90 text-slate-200">
                   <tr>
                     {block.headers.map((header, hIdx) => (
@@ -359,7 +380,7 @@ export function MarkdownRenderer({ content, citations = [] }) {
                   {block.rows.map((row, rIdx) => (
                     <tr key={rIdx} className="hover:bg-slate-900/40">
                       {block.headers.map((_, cIdx) => (
-                        <td key={cIdx} className="px-3.5 py-2 align-top">
+                        <td key={cIdx} className="min-w-0 break-words px-3.5 py-2 align-top">
                           {renderInlineTokens(row[cIdx] || '', citationByLabel, `td-${idx}-${rIdx}-${cIdx}`)}
                         </td>
                       ))}

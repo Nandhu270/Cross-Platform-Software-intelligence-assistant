@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { CitationList } from './CitationList';
+import { FullCodeViewer } from './FullCodeViewer';
 import { MarkdownRenderer } from './MarkdownRenderer';
 
 export function ChatMessageBubble({
@@ -28,7 +29,7 @@ export function ChatMessageBubble({
 
   if (isUser) {
     return (
-      <div className="ml-auto max-w-2xl rounded-2xl border border-indigo-500/35 bg-gradient-to-br from-indigo-950/60 to-slate-900/90 px-4 py-3.5 text-slate-100 shadow-sm">
+      <div className="ml-auto max-w-2xl min-w-0 overflow-hidden rounded-2xl border border-indigo-500/35 bg-gradient-to-br from-indigo-950/60 to-slate-900/90 px-4 py-3.5 text-slate-100 shadow-sm">
         <div className="mb-1.5 flex items-center justify-between gap-2 text-[11px]">
           <span className="font-semibold uppercase tracking-wider text-indigo-300">
             You
@@ -52,7 +53,7 @@ export function ChatMessageBubble({
   }
 
   return (
-    <div className="rounded-2xl border border-slate-800/90 bg-slate-900/85 p-5 text-slate-100 shadow-md shadow-black/20">
+    <div className="min-w-0 overflow-hidden rounded-2xl border border-slate-800/90 bg-slate-900/85 p-5 text-slate-100 shadow-md shadow-black/20">
       <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/70 pb-3 text-xs">
         <div className="flex flex-wrap items-center gap-2">
           <span className="inline-flex h-6 w-6 items-center justify-center rounded-lg border border-indigo-500/40 bg-indigo-500/15 text-[10px] font-bold tracking-tight text-indigo-300">
@@ -88,6 +89,8 @@ export function ChatMessageBubble({
       </div>
 
       <MarkdownRenderer content={message.content} citations={message.citations || []} />
+
+      <FullCodeViewer codeSnippets={message.code_snippets || []} />
 
       {suggestedReplies.length > 0 && typeof onQuickReply === 'function' && (
         <div className="mt-4 flex flex-wrap items-center gap-2 rounded-xl border border-indigo-500/20 bg-slate-950/50 px-3 py-2.5">

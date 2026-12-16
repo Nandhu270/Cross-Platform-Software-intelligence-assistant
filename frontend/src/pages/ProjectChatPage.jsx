@@ -179,8 +179,8 @@ export function ProjectChatPage() {
 
         <Alert variant="error">{error}</Alert>
 
-        <div className="grid gap-6 lg:grid-cols-[280px_1fr]">
-          <aside className="rounded-2xl border border-slate-800 bg-slate-900/70 p-4 space-y-4">
+        <div className="grid min-w-0 gap-6 lg:grid-cols-[280px_minmax(0,1fr)]">
+          <aside className="min-w-0 rounded-2xl border border-slate-800 bg-slate-900/70 p-4 space-y-4">
             <div className="flex items-center justify-between gap-2">
               <h2 className="text-sm font-semibold text-white">Conversations</h2>
               <button
@@ -238,8 +238,8 @@ export function ProjectChatPage() {
             )}
           </aside>
 
-          <section className="flex min-h-[580px] flex-col justify-between rounded-2xl border border-slate-800 bg-slate-900/70 p-5 shadow-xl shadow-black/20">
-            <div className="space-y-4 overflow-y-auto pr-1">
+          <section className="flex min-w-0 min-h-[580px] flex-col justify-between overflow-hidden rounded-2xl border border-slate-800 bg-slate-900/70 p-5 shadow-xl shadow-black/20">
+            <div className="min-w-0 space-y-4 overflow-x-hidden overflow-y-auto pr-1">
               {loadingConversation ? (
                 <div className="space-y-4">
                   <AssistantLoadingSkeleton label="Loading conversation history..." />

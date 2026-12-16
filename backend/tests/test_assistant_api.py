@@ -1103,6 +1103,22 @@ def test_bare_filename_summary_expands_full_file_and_avoids_substring_false_matc
             {"chunk_role": "symbol", "symbol_name": "getItems", "qualified_name": "Dashboard.getItems"},
         ),
         (
+            "c-dash-layout",
+            dash_path,
+            213,
+            217,
+            "public Layout getLayout() { return layout; }",
+            {"chunk_role": "symbol", "symbol_name": "getLayout", "qualified_name": "Dashboard.getLayout"},
+        ),
+        (
+            "c-dash-embedded",
+            dash_path,
+            238,
+            242,
+            "public EmbeddedDashboard getEmbedded() { return embedded; }",
+            {"chunk_role": "symbol", "symbol_name": "getEmbedded", "qualified_name": "Dashboard.getEmbedded"},
+        ),
+        (
             "c-emb-dash",
             emb_dash_path,
             45,
@@ -1171,7 +1187,10 @@ def test_bare_filename_summary_expands_full_file_and_avoids_substring_false_matc
     assert "@Table(name = \"dashboard\")" in prompt
     assert "BaseMetadataObject" in prompt
     assert "getItems()" in prompt
-    assert "EmbeddedDashboard" not in prompt
+    assert "getLayout()" in prompt
+    assert "getEmbedded()" in prompt
+    assert "EmbeddedDashboard" not in prompt or "public EmbeddedDashboard getEmbedded()" in prompt
+    assert "private String provider;" not in prompt
 
 
 @pytest.mark.django_db
@@ -1249,3 +1268,353 @@ def test_unindexed_bare_filename_fetches_from_github_ondemand(rag_env, monkeypat
     prompt = rag_env["state"]["captured_requests"][0]["messages"][-1]["content"]
     assert "public class RouteHelper" in prompt
     assert "normalizePath" in prompt
+
+
+@pytest.mark.django_db
+def test_show_full_code_retrieves_complete_file_and_persists_across_followup(rag_env, monkeypatch, settings):
+    """Asking for the code retrieves the entire unmodified file (even on follow-up) and persists code_snippets."""
+    import base64
+    from apps.knowledge_base.models import DocumentChunk
+    from core.ingestion.github_client import GitHubClient
+
+    settings.GITHUB_ON_DEMAND_LOOKUP_ENABLED = True
+    user = User.objects.create_user(email="fullcode@example.com", password="Password123!")
+    org = Organization.objects.create(name="Code Org", slug="code-org", owner=user)
+    Membership.objects.create(organization=org, user=user, role=OrganizationRole.OWNER)
+    project = Project.objects.create(organization=org, name="Code Proj", created_by=user)
+
+    repo = Repository.objects.create(
+        project=project,
+        provider=RepositoryProvider.GITHUB,
+        repository_url="https://github.com/acme/backend",
+        repository_identifier="acme/backend",
+        default_branch="master",
+        latest_commit_sha="deadbeef1234",
+        github_metadata={
+            "description": "Large repo metadata " * 40,
+            "contributors": [{"login": f"dev{i}", "type": "User", "contributions": 100 - i} for i in range(20)],
+            "recent_pull_requests": [
+                {"number": 100 + i, "title": f"PR {i}", "state": "open", "base_branch": "master", "head_branch": f"f{i}"}
+                for i in range(5)
+            ],
+        },
+    )
+
+    dash_path = "dhis-2/dhis-api/src/main/java/org/hisp/dhis/dashboard/Dashboard.java"
+    full_java = (
+        "package org.hisp.dhis.dashboard;\n\n"
+        "import jakarta.persistence.Entity;\n"
+        "import org.hisp.dhis.layout.Layout;\n\n"
+        "@Entity\n"
+        "public class Dashboard {\n"
+        "  private Layout layout;\n"
+        "  public Dashboard(String name) {}\n"
+        "  public Layout getLayout() { return layout; }\n"
+        "}\n"
+    )
+
+    DocumentChunk.objects.create(
+        project=project,
+        repository=repo,
+        chunk_id="c-dash-summary",
+        document_type="code",
+        language="java",
+        file_path=dash_path,
+        start_line=7,
+        end_line=11,
+        content="public class Dashboard { public Layout getLayout() { return layout; } }",
+        content_hash=hashlib.sha256(b"dash-summary").hexdigest(),
+        metadata={"chunk_role": "parent_context", "source_commit_sha": "deadbeef1234"},
+        source_location={"file_path": dash_path, "start_line": 7, "end_line": 11, "source_commit_sha": "deadbeef1234"},
+    )
+
+    def gh_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == f"/repos/acme/backend/contents/{dash_path}":
+            return httpx.Response(
+                200,
+                json={
+                    "type": "file",
+                    "encoding": "base64",
+                    "content": base64.b64encode(full_java.encode()).decode(),
+                    "html_url": f"https://github.com/acme/backend/blob/deadbeef1234/{dash_path}",
+                },
+            )
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    monkeypatch.setattr(
+        "apps.assistant.services.github_ondemand_service._default_github_client",
+        lambda token: GitHubClient(
+            access_token=token,
+            http_client=httpx.Client(transport=httpx.MockTransport(gh_handler)),
+        ),
+    )
+
+    client = APIClient()
+    client.force_authenticate(user=user)
+
+    # Turn 1: Summary request uses compact repo header so heavy contributor/PR metadata does not bloat prompt
+    rag_env["state"]["groq_body"] = "Observed in [C1]: Dashboard exposes getLayout()."
+    t1 = client.post(
+        f"/api/assistant/projects/{project.id}/chat/",
+        {"question": "Tell me the summary of Dashboard.java"},
+        format="json",
+    )
+    assert t1.status_code == 201
+    prompt1 = rag_env["state"]["captured_requests"][0]["messages"][-1]["content"]
+    assert "Large repo metadata" not in prompt1
+    assert t1.json()["assistant_message"]["code_snippets"] == []
+
+    # Turn 2: Follow-up "Show me the full code" resolves Dashboard.java from Turn 1 and attaches all 11 lines
+    conv_id = t1.json()["conversation"]["id"]
+    rag_env["state"]["groq_body"] = "Here is the complete Dashboard.java source [C1]."
+    t2 = client.post(
+        f"/api/assistant/projects/{project.id}/chat/",
+        {"question": "Show me the full code", "conversation_id": conv_id},
+        format="json",
+    )
+    assert t2.status_code == 201
+    snippets = t2.json()["assistant_message"]["code_snippets"]
+    assert len(snippets) == 1
+    assert snippets[0]["file_path"] == dash_path
+    assert snippets[0]["source"] == "github"
+    assert snippets[0]["truncated"] is False
+    assert snippets[0]["line_count"] == 11
+    assert "import jakarta.persistence.Entity;" in snippets[0]["content"]
+    assert "public Layout getLayout()" in snippets[0]["content"]
+
+    prompt2 = rag_env["state"]["captured_requests"][1]["messages"][-1]["content"]
+    assert "Full Source Code Viewer Attached:" in prompt2
+
+    # Reloading saved conversation preserves code_snippets cleanly
+    detail = client.get(f"/api/assistant/projects/{project.id}/conversations/{conv_id}/")
+    assert detail.status_code == 200
+    assert detail.json()["messages"][-1]["code_snippets"][0]["file_path"] == dash_path
+
+
+@pytest.mark.django_db
+def test_conversation_context_carryover_and_exact_line_range_slice(rag_env, monkeypatch, settings):
+    """Follow-up line-range questions reuse cached conversation code_snippets and prioritize exact lines."""
+    import base64
+    from apps.knowledge_base.models import DocumentChunk
+    from core.ingestion.github_client import GitHubClient
+
+    settings.GITHUB_ON_DEMAND_LOOKUP_ENABLED = True
+    user = User.objects.create_user(email="lineslice@example.com", password="Password123!")
+    org = Organization.objects.create(name="Slice Org", slug="slice-org", owner=user)
+    Membership.objects.create(organization=org, user=user, role=OrganizationRole.OWNER)
+    project = Project.objects.create(organization=org, name="Slice Proj", created_by=user)
+
+    repo = Repository.objects.create(
+        project=project,
+        provider=RepositoryProvider.GITHUB,
+        repository_url="https://github.com/acme/backend",
+        repository_identifier="acme/backend",
+        default_branch="master",
+        latest_commit_sha="ffb40bcdb7c9",
+    )
+
+    dash_path = "dhis-2/dhis-api/src/main/java/org/hisp/dhis/dashboard/Dashboard.java"
+    file_lines = [f"// filler line {i}" for i in range(1, 404)]
+    file_lines[0] = "package org.hisp.dhis.dashboard;"
+    file_lines[98] = "public class Dashboard {"
+    # Place getHref() at exact lines 367..374 (0-based index 366..373)
+    file_lines[366] = "  @Override"
+    file_lines[367] = "  @JsonProperty(access = JsonProperty.Access.READ_ONLY)"
+    file_lines[368] = "  public String getHref() {"
+    file_lines[369] = "    return href;"
+    file_lines[370] = "  }"
+    file_lines[371] = "  // end getHref"
+    file_lines[372] = "  // line 373"
+    file_lines[373] = "  // line 374"
+    full_java = "\n".join(file_lines) + "\n"
+
+    DocumentChunk.objects.create(
+        project=project,
+        repository=repo,
+        chunk_id="c-dash-top",
+        document_type="code",
+        language="java",
+        file_path=dash_path,
+        start_line=1,
+        end_line=10,
+        content="package org.hisp.dhis.dashboard;",
+        content_hash=hashlib.sha256(b"top").hexdigest(),
+        metadata={"chunk_role": "grouped_declarations", "source_commit_sha": "ffb40bcdb7c9"},
+        source_location={"file_path": dash_path, "start_line": 1, "end_line": 10, "source_commit_sha": "ffb40bcdb7c9"},
+    )
+
+    gh_calls: list[str] = []
+
+    def gh_handler(request: httpx.Request) -> httpx.Response:
+        gh_calls.append(request.url.path)
+        if request.url.path == f"/repos/acme/backend/contents/{dash_path}":
+            return httpx.Response(
+                200,
+                json={
+                    "type": "file",
+                    "encoding": "base64",
+                    "content": base64.b64encode(full_java.encode()).decode(),
+                    "html_url": f"https://github.com/acme/backend/blob/ffb40bcdb7c9/{dash_path}",
+                },
+            )
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    monkeypatch.setattr(
+        "apps.assistant.services.github_ondemand_service._default_github_client",
+        lambda token: GitHubClient(
+            access_token=token,
+            http_client=httpx.Client(transport=httpx.MockTransport(gh_handler)),
+        ),
+    )
+
+    client = APIClient()
+    client.force_authenticate(user=user)
+
+    # Turn 1: Fetch full code of Dashboard.java
+    rag_env["state"]["groq_body"] = "Attached full code for Dashboard.java [C1]."
+    t1 = client.post(
+        f"/api/assistant/projects/{project.id}/chat/",
+        {"question": "Give me the code in Dashboard.java"},
+        format="json",
+    )
+    assert t1.status_code == 201
+    conv_id = t1.json()["conversation"]["id"]
+    assert t1.json()["assistant_message"]["code_snippets"][0]["line_count"] == 403
+    assert len(gh_calls) == 1
+
+    # Turn 2: Follow-up requesting line 367 - 374 without repeating Dashboard.java (and zero extra GitHub calls)
+    gh_calls.clear()
+    rag_env["state"]["groq_body"] = "Observed in [C1]: getHref() is defined at lines 367-374."
+    t2 = client.post(
+        f"/api/assistant/projects/{project.id}/chat/",
+        {"question": "Give me the code fron line no 367 - 374", "conversation_id": conv_id},
+        format="json",
+    )
+    assert t2.status_code == 201
+    assert gh_calls == []
+
+    prompt2 = rag_env["state"]["captured_requests"][1]["messages"][-1]["content"]
+    assert "368:   @JsonProperty(access = JsonProperty.Access.READ_ONLY)" in prompt2
+    assert "369:   public String getHref() {" in prompt2
+    assert "Active file in conversation:" in prompt2
+
+    t2_snippets = t2.json()["assistant_message"]["code_snippets"]
+    assert len(t2_snippets) == 1
+    assert t2_snippets[0]["start_line"] == 367
+    assert t2_snippets[0]["end_line"] == 374
+    assert t2_snippets[0]["line_count"] == 8
+    assert t2_snippets[0]["github_url"].endswith("#L367-L374")
+    assert "public String getHref()" in t2_snippets[0]["content"]
+
+    # Turn 3: Non-code anaphoric follow-up keeps Dashboard.java active
+    rag_env["state"]["groq_body"] = "Observed in [C1]: getHref returns href."
+    t3 = client.post(
+        f"/api/assistant/projects/{project.id}/chat/",
+        {"question": "What does getHref in this file return?", "conversation_id": conv_id},
+        format="json",
+    )
+    assert t3.status_code == 201
+    prompt3 = rag_env["state"]["captured_requests"][2]["messages"][-1]["content"]
+    assert f"Active file in conversation: {dash_path}" in prompt3
+
+    # Turn 4: After Turn 2 saved a narrow 367-374 slice, asking "Show lines 99 - 101" still uses Turn 1's full 403-line cache
+    gh_calls.clear()
+    rag_env["state"]["groq_body"] = "Observed in [C1]: class Dashboard starts at line 99."
+    t4 = client.post(
+        f"/api/assistant/projects/{project.id}/chat/",
+        {"question": "Show lines 99 - 101", "conversation_id": conv_id},
+        format="json",
+    )
+    assert t4.status_code == 201
+    assert gh_calls == []
+    t4_snippets = t4.json()["assistant_message"]["code_snippets"]
+    assert len(t4_snippets) == 1
+    assert t4_snippets[0]["start_line"] == 99
+    assert t4_snippets[0]["end_line"] == 101
+    assert "public class Dashboard {" in t4_snippets[0]["content"]
+
+    # Turn 5: Short non-anaphoric symbol follow-up ("What annotations are used?") carries file context,
+    # whereas repo-wide query ("What languages are used?") does NOT hijack with Dashboard.java
+    t5 = client.post(
+        f"/api/assistant/projects/{project.id}/chat/",
+        {"question": "What annotations are used?", "conversation_id": conv_id},
+        format="json",
+    )
+    assert t5.status_code == 201
+    prompt5 = rag_env["state"]["captured_requests"][4]["messages"][-1]["content"]
+    assert f"Active file in conversation: {dash_path}" in prompt5
+
+    t6 = client.post(
+        f"/api/assistant/projects/{project.id}/chat/",
+        {"question": "What languages are used?", "conversation_id": conv_id},
+        format="json",
+    )
+    assert t6.status_code == 201
+    prompt6 = rag_env["state"]["captured_requests"][5]["messages"][-1]["content"]
+    assert "Active file in conversation:" not in prompt6
+
+
+@pytest.mark.django_db
+def test_pr_context_carryover_across_anaphoric_followup(rag_env):
+    """Asking anaphoric follow-ups after a PR question carries Active PR context cleanly."""
+    from apps.knowledge_base.models import DocumentChunk
+
+    user = User.objects.create_user(email="prctx@example.com", password="Password123!")
+    org = Organization.objects.create(name="PR Ctx Org", slug="pr-ctx-org", owner=user)
+    Membership.objects.create(organization=org, user=user, role=OrganizationRole.OWNER)
+    project = Project.objects.create(organization=org, name="PR Ctx Proj", created_by=user)
+
+    repo = Repository.objects.create(
+        project=project,
+        provider=RepositoryProvider.GITHUB,
+        repository_url="https://github.com/acme/backend",
+        repository_identifier="acme/backend",
+        default_branch="master",
+    )
+
+    pr_text = "PR #26573 fix route multipart duplication\nChanged Files: RouteService.java"
+    emb = rag_env["embedder"].embed_documents([pr_text])[0]
+    rag_env["qdrant"].upsert_chunks(
+        [
+            VectorChunkRecord(
+                chunk_id="pr-26573-chunk",
+                tenant_id=str(org.id),
+                project_id=str(project.id),
+                file_path="github/pulls/PR-26573.json",
+                language="json",
+                dense_vector=emb.dense,
+                sparse_vector=emb.sparse,
+                extra_payload={
+                    "document_id": "pr-doc-26573",
+                    "repository_id": str(repo.id),
+                    "document_type": "pull_request",
+                    "pr_number": "26573",
+                    "start_line": 1,
+                    "end_line": 10,
+                    "content": pr_text,
+                    "content_hash": hashlib.sha256(pr_text.encode()).hexdigest(),
+                },
+            )
+        ]
+    )
+
+    client = APIClient()
+    client.force_authenticate(user=user)
+
+    rag_env["state"]["groq_body"] = "Observed in [C1]: PR #26573 modifies RouteService.java."
+    t1 = client.post(
+        f"/api/assistant/projects/{project.id}/chat/",
+        {"question": "Summarize PR #26573"},
+        format="json",
+    )
+    assert t1.status_code == 201
+    conv_id = t1.json()["conversation"]["id"]
+
+    t2 = client.post(
+        f"/api/assistant/projects/{project.id}/chat/",
+        {"question": "Which files did it change?", "conversation_id": conv_id},
+        format="json",
+    )
+    assert t2.status_code == 201
+    prompt2 = rag_env["state"]["captured_requests"][1]["messages"][-1]["content"]
+    assert "Active PR in conversation: PR #26573" in prompt2

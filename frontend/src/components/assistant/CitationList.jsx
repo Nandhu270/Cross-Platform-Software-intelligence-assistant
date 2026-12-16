@@ -78,6 +78,10 @@ function formatLineSpans(items) {
 
 function BundledSourceRow({ bundle }) {
   const labels = bundle.items.map((item) => item.label).filter(Boolean);
+  const labelBadge =
+    labels.length > 6
+      ? `[${labels[0]}..${labels[labels.length - 1]}]`
+      : `[${labels.join(', ')}]`;
   const lineSpans = formatLineSpans(bundle.items);
   const primaryItem = bundle.items[0];
   const symbol =
@@ -95,11 +99,11 @@ function BundledSourceRow({ bundle }) {
 
   return (
     <div
-      className={`flex flex-wrap items-center justify-between gap-2.5 rounded-xl border px-3 py-2 text-xs transition ${badgeTone}`}
+      className={`flex min-w-0 max-w-full flex-wrap items-center justify-between gap-2.5 overflow-hidden rounded-xl border px-3 py-2 text-xs transition ${badgeTone}`}
     >
       <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
         <span className="inline-flex shrink-0 items-center rounded-md border border-indigo-500/35 bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-indigo-300">
-          [{labels.join(', ')}]
+          {labelBadge}
         </span>
 
         {bundle.githubUrl ? (
@@ -107,7 +111,7 @@ function BundledSourceRow({ bundle }) {
             href={bundle.githubUrl}
             target="_blank"
             rel="noopener noreferrer"
-            className="truncate font-mono text-xs font-medium text-slate-100 hover:text-indigo-300 transition"
+            className="min-w-0 max-w-full truncate font-mono text-xs font-medium text-slate-100 hover:text-indigo-300 transition"
             title={`Open ${displayLocation} on GitHub`}
           >
             {displayLocation}
@@ -115,13 +119,13 @@ function BundledSourceRow({ bundle }) {
         ) : bundle.internalUrl ? (
           <Link
             to={bundle.internalUrl}
-            className="truncate font-mono text-xs font-medium text-slate-100 hover:text-indigo-300 transition"
+            className="min-w-0 max-w-full truncate font-mono text-xs font-medium text-slate-100 hover:text-indigo-300 transition"
             title={`Open ${displayLocation}`}
           >
             {displayLocation}
           </Link>
         ) : (
-          <span className="truncate font-mono text-xs text-slate-200">
+          <span className="min-w-0 max-w-full truncate font-mono text-xs text-slate-200">
             {displayLocation}
           </span>
         )}

@@ -292,3 +292,22 @@ def test_oversized_java_enum_and_single_long_line_enforces_max_chars():
     js_chunks = chunk_canonical_document(single_line_doc, config=config)
     assert len(js_chunks) >= 5
     assert all(len(c.content) <= 8000 for c in js_chunks)
+
+
+def test_java_class_parent_context_preserves_field_types():
+    java_src = (
+        "package org.hisp.dhis.dashboard;\n\n"
+        "public class Dashboard {\n"
+        "  private Layout layout;\n"
+        "  private List<String> allowedFilters;\n"
+        "  private EmbeddedDashboard embedded;\n"
+        "  public Dashboard(String name) {}\n"
+        "  public Layout getLayout() { return layout; }\n"
+        "}\n"
+    )
+    doc = _build_code_doc(source=java_src, file_path="Dashboard.java")
+    chunks = chunk_canonical_document(doc)
+    parent_ctx = next(c for c in chunks if c.metadata.get("chunk_role") == "parent_context")
+    assert "private Layout layout;" in parent_ctx.content
+    assert "private List<String> allowedFilters;" in parent_ctx.content
+    assert "private EmbeddedDashboard embedded;" in parent_ctx.content

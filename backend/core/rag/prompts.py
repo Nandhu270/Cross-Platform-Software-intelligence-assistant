@@ -66,7 +66,7 @@ def build_rag_messages(
         "Instructions:\n"
         "- Base your answer strictly on the Connected Repositories Metadata and Retrieved Project Evidence above.\n"
         "- Format answers cleanly with Markdown headings (###), concise bullet points or tables where helpful, and ASCII citation tags like [C1], [C2].\n"
-        "- Only claim behavior, fallbacks, errors, or test assertions directly shown in the snippets; do not claim a deprecated field is removed/unused if the diff preserves fallback handling, and list any extra files from `Changed Files` whose diffs were omitted.\n"
+        "- Only claim behavior, fallbacks, errors, or test assertions directly shown in the snippets; do not claim a deprecated field is removed/unused if the diff preserves fallback handling, never guess unshown field types or constructor counts (and recognize annotations like @NoArgsConstructor/@AllArgsConstructor/@Getter/@Setter/@Data generate constructors/accessors), and list any extra files from `Changed Files` whose diffs were omitted.\n"
         "- Clearly separate directly observed facts and [VERIFIED] graph edges from any labeled Inference or [INFERRED] graph hypothesis.\n"
         "- NEVER present [INFERRED] relationships as verified facts.\n"
         "- If Connected Repositories Metadata instructs you to ask a clarification question (such as choosing a contributor type or repository), or if the request is genuinely ambiguous across multiple observed targets/scopes in the evidence, ask one concise clarifying question with bulleted observed options before guessing.\n"

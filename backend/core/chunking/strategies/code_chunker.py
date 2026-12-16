@@ -126,16 +126,30 @@ class CodeAwareChunker(BaseChunkingStrategy):
             header_lines.append(container.signature)
 
         if children:
-            member_lines = [
-                f"  - {c.kind} {c.name} (L{c.start_line}-L{c.end_line})"
-                for c in children[:25]
-            ]
-            candidate = "\n".join([*header_lines, *member_lines])
-            if (
-                token_counter.count_tokens(candidate) <= config.max_tokens
-                and len(candidate) <= config.max_chars
-            ):
-                return candidate, preamble
+            current_lines = list(header_lines)
+            for c in children[:30]:
+                if c.kind in DECLARATION_KINDS:
+                    raw_decl = (
+                        c.signature
+                        or " ".join(all_lines[max(0, c.start_line - 1) : c.end_line])
+                    )
+                    compact_decl = " ".join(raw_decl.split())[:140]
+                    line_text = f"  - {compact_decl} (L{c.start_line}-L{c.end_line})"
+                else:
+                    line_text = f"  - {c.kind} {c.name} (L{c.start_line}-L{c.end_line})"
+
+                candidate = "\n".join([*current_lines, line_text])
+                if (
+                    token_counter.count_tokens(candidate) <= config.max_tokens
+                    and len(candidate) <= config.max_chars
+                ):
+                    current_lines.append(line_text)
+                else:
+                    break
+
+            joined_with_members = "\n".join(current_lines).strip()
+            if joined_with_members and len(joined_with_members) <= config.max_chars:
+                return joined_with_members, preamble
 
         joined = "\n".join(header_lines).strip()
         if joined and len(joined) <= config.max_chars:
@@ -411,13 +425,17 @@ class CodeAwareChunker(BaseChunkingStrategy):
                     )
                     chunks.append(part_chunk)
 
-        # 3. Group adjacent small top-level declarations while retaining per-symbol metadata.
+        # 3. Group adjacent small top-level declarations (and any class fields omitted from parent_context).
         for sym in symbols:
             if sym.kind in DECLARATION_KINDS and not sym.parent:
                 small_declarations.append(sym)
             elif sym.kind in DECLARATION_KINDS and sym.parent:
-                # Field inside a class: only emit standalone if parent had no context chunk.
-                if sym.parent not in context_chunk_id_by_qname:
+                parent_chunk = next(
+                    (c for c in chunks if c.chunk_id == context_chunk_id_by_qname.get(sym.parent)),
+                    None,
+                )
+                line_marker = f"(L{sym.start_line}-L{sym.end_line})"
+                if parent_chunk is None or line_marker not in parent_chunk.content:
                     small_declarations.append(sym)
 
         small_declarations.sort(key=lambda s: (s.start_line, s.end_line))

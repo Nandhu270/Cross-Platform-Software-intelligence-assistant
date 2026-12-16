@@ -64,6 +64,7 @@ class ChatMessage(models.Model):
     role = models.CharField(max_length=20, choices=MessageRole.choices)
     content = models.TextField()
     citations = models.JSONField(default=list, blank=True)
+    code_snippets = models.JSONField(default=list, blank=True)
     evidence_status = models.CharField(
         max_length=32,
         choices=EvidenceStatus.choices,

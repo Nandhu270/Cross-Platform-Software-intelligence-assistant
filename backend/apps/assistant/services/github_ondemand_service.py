@@ -40,6 +40,7 @@ from core.ingestion.github_client import (
 )
 from core.ingestion.github_url import parse_github_repository_url
 from core.parsing.pipeline import build_default_parser_registry, parse_source_content
+from core.rag.context_builder import build_github_citation_url
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +74,38 @@ _BARE_FILENAME_RE = re.compile(
     r"(?<![/.\w\-])([A-Za-z0-9_.\-]+\.(?:py|js|jsx|ts|tsx|java|kt|kts|cpp|cc|cxx|hpp|h|c|cs|go|rs|rb|php|swift|scala|sql|sh|bash|yaml|yml|json|xml|md|txt|html|css|scss|gradle|toml|ini|cfg|properties|proto|graphql))\b",
     re.IGNORECASE,
 )
+_SHOW_CODE_RE = re.compile(
+    r"\b(?:show|give|get|retrieve|display|print|view|fetch|read|paste|output|return)\b[^.?]{0,45}"
+    r"\b(?:full\s+|entire\s+|complete\s+|whole\s+|all\s+(?:the\s+)?)?(?:source\s+)?(?:code|file|contents?)\b"
+    r"|\b(?:show|give|get|retrieve|display|print|view|fetch|paste|output|return)\b[^.?]{0,25}\blines?\s*(?:no\.?|number|#)?\s*\d+\b"
+    r"|\b(?:full|entire|complete|whole|all)\s+(?:the\s+)?(?:source\s+)?code\b",
+    re.IGNORECASE,
+)
+
+
+def wants_full_code_display(question: str) -> bool:
+    """Return True when the user explicitly requests to view/retrieve a file's full source code."""
+    return bool(_SHOW_CODE_RE.search(question or ""))
+
+
+def resolve_file_targets_from_conversation(question: str, conversation=None) -> list[str]:
+    """Resolve explicit file paths/filenames from the question or recent conversation turns."""
+    intents = _extract_intents(question)
+    direct = [*intents["file_paths"], *intents["bare_filenames"]]
+    if direct or conversation is None:
+        return direct
+
+    recent_msgs = list(conversation.messages.order_by("-created_at")[:6])
+    for msg in recent_msgs:
+        for cite in msg.citations or []:
+            fpath = str((cite or {}).get("file_path") or "").strip()
+            if fpath and not fpath.startswith("github/"):
+                return [fpath]
+        msg_intents = _extract_intents(msg.content or "")
+        found = [*msg_intents["file_paths"], *msg_intents["bare_filenames"]]
+        if found:
+            return found[:1]
+    return []
 
 
 def _default_github_client(access_token: str | None) -> GitHubClient:
@@ -287,9 +320,13 @@ def expand_targeted_file_chunks(project, question: str) -> tuple[list[dict], lis
             DocumentChunk.objects.filter(project=project)
             .filter(Q(file_path=clean_target) | Q(file_path__endswith=f"/{clean_target}"))
             .select_related("parsed_document")
-            .order_by("file_path", "start_line")
         )
-        distinct_paths = list(qs.values_list("file_path", flat=True).distinct()[:8])
+        # Order solely by file_path before DISTINCT so SQL does not add start_line to DISTINCT columns.
+        distinct_paths = list(
+            dict.fromkeys(
+                qs.order_by("file_path").values_list("file_path", flat=True).distinct()[:8]
+            )
+        )
         if not distinct_paths:
             continue
 
@@ -885,3 +922,148 @@ def lookup_and_cache_github_evidence(
         client.close()
 
     return collected_hits, notes
+
+
+def fetch_full_file_source_for_chat(
+    *,
+    user,
+    project,
+    targets: list[str],
+    max_chars: int = 150000,
+) -> list[dict]:
+    """Retrieve complete source code for explicitly requested file(s) without truncating code lines."""
+    if not targets:
+        return []
+
+    repos = list(
+        Repository.objects.filter(
+            project=project, provider=RepositoryProvider.GITHUB
+        ).order_by("-last_synced_at", "-updated_at")[:3]
+    )
+    snippets: list[dict] = []
+    seen_paths: set[str] = set()
+    allow_github = bool(getattr(settings, "GITHUB_ON_DEMAND_LOOKUP_ENABLED", True))
+
+    client = _default_github_client(get_user_github_token(user)) if (allow_github and repos) else None
+    try:
+        for target in targets[:2]:
+            clean_target = (target or "").strip().lstrip("/")
+            if not clean_target:
+                continue
+
+            qs = (
+                DocumentChunk.objects.filter(project=project)
+                .filter(Q(file_path=clean_target) | Q(file_path__endswith=f"/{clean_target}"))
+                .select_related("repository")
+            )
+            distinct_paths = list(
+                dict.fromkeys(
+                    qs.order_by("file_path").values_list("file_path", flat=True).distinct()[:4]
+                )
+            )
+            # Only resolve unambiguously when 1 file matches (or exact match exists)
+            if len(distinct_paths) > 1:
+                continue
+
+            exact_path = distinct_paths[0] if distinct_paths else ""
+            target_repo = None
+            commit_sha = ""
+            language = ""
+            chunk_rows: list[DocumentChunk] = []
+
+            if exact_path:
+                chunk_rows = list(qs.filter(file_path=exact_path).order_by("start_line")[:60])
+                if chunk_rows:
+                    target_repo = chunk_rows[0].repository
+                    language = chunk_rows[0].language
+                    commit_sha = str(
+                        (chunk_rows[0].source_location or {}).get("source_commit_sha")
+                        or (chunk_rows[0].metadata or {}).get("source_commit_sha")
+                        or ""
+                    )
+
+            target_repo = target_repo or (repos[0] if repos else None)
+            raw_text = ""
+            html_url = ""
+            source_kind = "chunks"
+
+            if client is not None and target_repo is not None:
+                try:
+                    repo_ref = parse_github_repository_url(target_repo.repository_url)
+                    owner, repo_name = repo_ref.owner, repo_ref.repo
+                    ref = commit_sha or target_repo.latest_commit_sha or target_repo.default_branch or ""
+                    resolved_path = exact_path or (clean_target if "/" in clean_target else "")
+
+                    if not resolved_path:
+                        matches = client.search_repository_code(
+                            owner, repo_name, f"filename:{clean_target}", max_items=3
+                        )
+                        exact_matches = [
+                            m for m in matches
+                            if str(m.get("path") or "").rsplit("/", 1)[-1].lower() == clean_target.lower()
+                        ]
+                        if len(exact_matches) == 1:
+                            resolved_path = str(exact_matches[0]["path"])
+
+                    if resolved_path:
+                        fetched = client.get_file_content_at_ref(
+                            owner, repo_name, resolved_path, ref=ref
+                        )
+                        if fetched is not None:
+                            raw_bytes, fetched_url = fetched
+                            if not is_binary_content(raw_bytes):
+                                raw_text = raw_bytes.decode("utf-8", errors="replace").replace("\r\n", "\n")
+                                exact_path = resolved_path
+                                html_url = fetched_url or build_github_citation_url(
+                                    {"file_path": exact_path, "source_commit_sha": ref},
+                                    target_repo.repository_url,
+                                    default_branch=target_repo.default_branch,
+                                )
+                                source_kind = "github"
+                except (GitHubClientError, UnsafeRepositoryPathError, Exception):
+                    pass
+
+            if not raw_text and chunk_rows:
+                raw_text = "\n\n".join(c.content for c in chunk_rows if c.content).strip()
+                source_kind = "chunks"
+
+            if not raw_text or not exact_path or exact_path in seen_paths:
+                continue
+
+            seen_paths.add(exact_path)
+            lines = raw_text.splitlines()
+            total_lines = len(lines)
+            was_truncated = False
+            display_text = raw_text
+            if len(display_text) > max_chars:
+                display_text = display_text[:max_chars].rsplit("\n", 1)[0]
+                was_truncated = True
+            shown_lines = len(display_text.splitlines())
+
+            if not html_url and target_repo is not None:
+                html_url = build_github_citation_url(
+                    {"file_path": exact_path, "source_commit_sha": commit_sha},
+                    target_repo.repository_url,
+                    default_branch=target_repo.default_branch,
+                )
+
+            snippets.append(
+                {
+                    "file_path": exact_path,
+                    "repository_identifier": target_repo.repository_identifier if target_repo else "",
+                    "language": language or exact_path.rsplit(".", 1)[-1].lower() if "." in exact_path else "text",
+                    "commit_sha": (commit_sha or (target_repo.latest_commit_sha if target_repo else ""))[:12],
+                    "branch": target_repo.default_branch if target_repo else "",
+                    "line_count": total_lines,
+                    "shown_line_count": shown_lines,
+                    "truncated": was_truncated,
+                    "source": source_kind,
+                    "github_url": html_url,
+                    "content": display_text,
+                }
+            )
+    finally:
+        if client is not None:
+            client.close()
+
+    return snippets
