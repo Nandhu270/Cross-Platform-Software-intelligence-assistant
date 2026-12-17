@@ -43,7 +43,7 @@ from core.rag.context_builder import (
     extract_referenced_citations,
     format_graph_context_text,
 )
-from core.rag.groq_adapter import GroqLLMProvider
+from core.rag.groq_adapter import GroqLLMProvider, LLMEmptyLengthError
 from core.rag.llm_interface import (
     LLMAPIError,
     LLMAuthError,
@@ -65,6 +65,7 @@ def get_configured_llm_provider() -> LLMProvider:
         model=getattr(settings, "GROQ_MODEL", ""),
         temperature=getattr(settings, "GROQ_TEMPERATURE", 0.2),
         max_tokens=getattr(settings, "GROQ_MAX_TOKENS", 2048),
+        reasoning_effort=getattr(settings, "GROQ_REASONING_EFFORT", "low"),
         timeout_seconds=getattr(settings, "GROQ_TIMEOUT_SECONDS", 30),
     )
 
@@ -964,11 +965,24 @@ def process_project_query(
             max_tokens=safe_max_tokens,
         )
     except LLMAPIError as exc:
-        if not _is_groq_payload_too_large_error(exc):
+        is_413 = _is_groq_payload_too_large_error(exc)
+        is_empty_len = isinstance(exc, LLMEmptyLengthError) or (
+            "reaching max_tokens limit" in str(exc).lower()
+        )
+        if not is_413 and not is_empty_len:
             raise _map_llm_error(exc) from exc
-        # Automatic fallback retry if actual provider tokenizer exceeded our conservative budget
-        retry_context_chars = max(700, min(max_context_chars // 2, len(grounded.context_text) // 2))
-        retry_prompt_tokens = max(700, min(max_prompt_tokens // 2, _estimate_prompt_tokens(messages) // 2))
+
+        if is_413:
+            # Automatic fallback retry if actual provider tokenizer exceeded our conservative budget
+            retry_context_chars = max(700, min(max_context_chars // 2, len(grounded.context_text) // 2))
+            retry_prompt_tokens = max(700, min(max_prompt_tokens // 2, _estimate_prompt_tokens(messages) // 2))
+            retry_configured_max = min(configured_max_tokens, 1536)
+        else:
+            # Reasoning model hit max_tokens before emitting text: trim prompt to free completion tokens
+            retry_context_chars = max(1200, (len(grounded.context_text) * 2) // 3)
+            retry_prompt_tokens = max(1400, min(max_prompt_tokens, 2800))
+            retry_configured_max = max(configured_max_tokens, 4096)
+
         grounded, messages, retry_max_tokens = _build_budgeted_rag_request(
             question=normalized_question,
             project_name=project.name,
@@ -978,14 +992,22 @@ def process_project_query(
             repository_context_text=repository_context_text[:1400],
             max_context_chars=retry_context_chars,
             max_prompt_tokens=retry_prompt_tokens,
-            configured_max_tokens=min(configured_max_tokens, 1536),
+            configured_max_tokens=retry_configured_max,
             tpm_limit=tpm_limit,
         )
+        final_retry_max = min(retry_max_tokens, 1536) if is_413 else retry_max_tokens
         try:
-            llm_response = provider.generate(
-                messages=messages,
-                max_tokens=min(retry_max_tokens, 1536),
-            )
+            if not is_413 and isinstance(provider, GroqLLMProvider):
+                llm_response = provider.generate(
+                    messages=messages,
+                    max_tokens=final_retry_max,
+                    reasoning_effort="low",
+                )
+            else:
+                llm_response = provider.generate(
+                    messages=messages,
+                    max_tokens=final_retry_max,
+                )
         except LLMError as retry_exc:
             raise _map_llm_error(retry_exc) from retry_exc
     except LLMError as exc:

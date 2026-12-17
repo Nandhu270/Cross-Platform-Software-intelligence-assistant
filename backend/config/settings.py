@@ -289,6 +289,7 @@ GROQ_MODEL = os.getenv("GROQ_MODEL", "").strip()
 GROQ_TEMPERATURE = parse_float("GROQ_TEMPERATURE", 0.2, min_value=0.0, max_value=2.0)
 GROQ_MAX_TOKENS = parse_int("GROQ_MAX_TOKENS", 2048)
 GROQ_TPM_LIMIT = parse_int("GROQ_TPM_LIMIT", 8000)
+GROQ_REASONING_EFFORT = os.getenv("GROQ_REASONING_EFFORT", "low").strip().lower()
 GROQ_TIMEOUT_SECONDS = parse_int("GROQ_TIMEOUT_SECONDS", 30)
 
 RAG_TOP_K = parse_int("RAG_TOP_K", 8)

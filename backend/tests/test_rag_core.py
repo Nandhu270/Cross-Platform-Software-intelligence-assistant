@@ -81,10 +81,22 @@ def test_groq_generate_parses_valid_response_and_sends_configured_model():
     assert captured["auth"] == "Bearer gsk_unit_key"
     assert captured["url"] == "https://api.groq.com/openai/v1/chat/completions"
     assert '"model":"configured-model-id"' in captured["body"].replace(" ", "")
+    assert "reasoning_effort" not in captured["body"]
     assert resp.content.startswith("Observed in [C1]")
     assert resp.model == "configured-model-id"
     assert resp.provider == "groq"
     assert resp.usage.total_tokens == 145
+
+    # Reasoning model (gpt-oss-*) forwards configured reasoning_effort
+    oss_provider = GroqLLMProvider(
+        api_key="gsk_unit_key",
+        base_url="https://api.groq.com/openai/v1",
+        model="openai/gpt-oss-20b",
+        reasoning_effort="low",
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    oss_provider.generate(messages=[LLMMessage(role="user", content="Explain greet")])
+    assert '"reasoning_effort":"low"' in captured["body"].replace(" ", "")
 
 
 @pytest.mark.parametrize(

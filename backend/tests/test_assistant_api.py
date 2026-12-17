@@ -1618,3 +1618,87 @@ def test_pr_context_carryover_across_anaphoric_followup(rag_env):
     assert t2.status_code == 201
     prompt2 = rag_env["state"]["captured_requests"][1]["messages"][-1]["content"]
     assert "Active PR in conversation: PR #26573" in prompt2
+
+
+@pytest.mark.django_db
+def test_project_chat_retries_when_reasoning_model_hits_empty_length_limit(monkeypatch, rag_env):
+    """If Groq returns finish_reason='length' with empty content, RAG trims prompt and retries with reasoning_effort='low'."""
+    import json as py_json
+
+    user = User.objects.create_user(email="maxlen@example.com", password="Password123!")
+    org = Organization.objects.create(name="MaxLen Org", slug="maxlen-org", owner=user)
+    Membership.objects.create(organization=org, user=user, role=OrganizationRole.OWNER)
+    project = Project.objects.create(organization=org, name="MaxLen Proj", created_by=user)
+
+    big_chunk = "def validate():\n" + ("    pass\n" * 600)
+    emb = rag_env["embedder"].embed_documents([big_chunk])[0]
+    rag_env["qdrant"].upsert_chunks(
+        [
+            VectorChunkRecord(
+                chunk_id="big-chunk-1",
+                tenant_id=str(org.id),
+                project_id=str(project.id),
+                file_path="src/validate.py",
+                language="python",
+                dense_vector=emb.dense,
+                sparse_vector=emb.sparse,
+                extra_payload={
+                    "document_id": "doc-big",
+                    "repository_id": "",
+                    "document_type": "code",
+                    "start_line": 1,
+                    "end_line": 601,
+                    "content": big_chunk,
+                    "content_hash": hashlib.sha256(big_chunk.encode()).hexdigest(),
+                },
+            )
+        ]
+    )
+
+    attempts: list[dict] = []
+
+    def groq_length_then_ok(request: httpx.Request) -> httpx.Response:
+        req_json = py_json.loads(request.read().decode("utf-8"))
+        attempts.append(req_json)
+        if len(attempts) == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "model": req_json["model"],
+                    "choices": [{"message": {"role": "assistant", "content": ""}, "finish_reason": "length"}],
+                    "usage": {"prompt_tokens": 3000, "completion_tokens": 2048, "total_tokens": 5048},
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "model": req_json["model"],
+                "choices": [{"message": {"role": "assistant", "content": "Observed in [C1]: validate passes."}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1800, "completion_tokens": 60, "total_tokens": 1860},
+            },
+        )
+
+    monkeypatch.setattr(
+        "apps.assistant.services.rag_service.get_configured_llm_provider",
+        lambda: GroqLLMProvider(
+            api_key="gsk_test_key",
+            base_url="https://api.groq.com/openai/v1",
+            model="openai/gpt-oss-20b",
+            reasoning_effort="medium",
+            http_client=httpx.Client(transport=httpx.MockTransport(groq_length_then_ok)),
+        ),
+    )
+
+    client = APIClient()
+    client.force_authenticate(user=user)
+    resp = client.post(
+        f"/api/assistant/projects/{project.id}/chat/",
+        {"question": "Explain validate"},
+        format="json",
+    )
+    assert resp.status_code == 201
+    assert len(attempts) == 2
+    assert attempts[0]["reasoning_effort"] == "medium"
+    assert attempts[1]["reasoning_effort"] == "low"
+    assert len(attempts[1]["messages"][-1]["content"]) < len(attempts[0]["messages"][-1]["content"])
+    assert "Observed in [C1]" in resp.json()["assistant_message"]["content"]

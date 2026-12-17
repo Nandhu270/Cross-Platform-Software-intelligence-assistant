@@ -19,6 +19,15 @@ from core.rag.llm_interface import (
 logger = logging.getLogger(__name__)
 
 
+class LLMEmptyLengthError(LLMAPIError):
+    """Raised when a model exhausts max_tokens (e.g. on reasoning) before emitting text."""
+
+
+def _is_reasoning_model(model_name: str) -> bool:
+    low = (model_name or "").strip().lower()
+    return "gpt-oss" in low
+
+
 def _extract_groq_error(response: httpx.Response) -> tuple[str, str]:
     """Return (message, error_code) extracted from a Groq error JSON body."""
     try:
@@ -52,6 +61,7 @@ class GroqLLMProvider(LLMProvider):
         model: str,
         temperature: float = 0.2,
         max_tokens: int = 2048,
+        reasoning_effort: str = "",
         timeout_seconds: float = 30.0,
         http_client: httpx.Client | None = None,
     ) -> None:
@@ -60,6 +70,7 @@ class GroqLLMProvider(LLMProvider):
         self.model = (model or "").strip()
         self.temperature = temperature
         self.max_tokens = max_tokens
+        self.reasoning_effort = (reasoning_effort or "").strip().lower()
         self.timeout_seconds = timeout_seconds
         self._http_client = http_client
 
@@ -84,6 +95,7 @@ class GroqLLMProvider(LLMProvider):
         temperature: float | None = None,
         max_tokens: int | None = None,
         model: str | None = None,
+        reasoning_effort: str | None = None,
     ) -> LLMResponse:
         """Send chat completion messages to Groq and return normalized LLMResponse."""
         self.validate_config()
@@ -100,6 +112,11 @@ class GroqLLMProvider(LLMProvider):
             "temperature": self.temperature if temperature is None else temperature,
             "max_tokens": self.max_tokens if max_tokens is None else max_tokens,
         }
+        selected_effort = (
+            self.reasoning_effort if reasoning_effort is None else reasoning_effort
+        ).strip().lower()
+        if _is_reasoning_model(selected_model) and selected_effort in {"low", "medium", "high"}:
+            payload["reasoning_effort"] = selected_effort
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
@@ -165,7 +182,7 @@ class GroqLLMProvider(LLMProvider):
 
         if not content:
             if finish_reason == "length":
-                raise LLMAPIError(
+                raise LLMEmptyLengthError(
                     "Groq API returned empty completion content after reaching max_tokens limit (increase GROQ_MAX_TOKENS)."
                 )
             raise LLMAPIError("Groq API returned an empty completion message.")
