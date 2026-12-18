@@ -1702,3 +1702,138 @@ def test_project_chat_retries_when_reasoning_model_hits_empty_length_limit(monke
     assert attempts[1]["reasoning_effort"] == "low"
     assert len(attempts[1]["messages"][-1]["content"]) < len(attempts[0]["messages"][-1]["content"])
     assert "Observed in [C1]" in resp.json()["assistant_message"]["content"]
+
+
+@pytest.mark.django_db
+def test_ondemand_per_file_commit_history_and_diff_across_followup(rag_env, monkeypatch, settings):
+    """Per-file commit history questions resolve active file and fetch GitHub commits?path=... on demand."""
+    from apps.knowledge_base.models import DocumentChunk
+    from core.ingestion.github_client import GitHubClient
+
+    settings.GITHUB_ON_DEMAND_LOOKUP_ENABLED = True
+    user = User.objects.create_user(email="filehist@example.com", password="Password123!")
+    org = Organization.objects.create(name="FileHist Org", slug="filehist-org", owner=user)
+    Membership.objects.create(organization=org, user=user, role=OrganizationRole.OWNER)
+    project = Project.objects.create(organization=org, name="FileHist Proj", created_by=user)
+
+    repo = Repository.objects.create(
+        project=project,
+        provider=RepositoryProvider.GITHUB,
+        repository_url="https://github.com/dhis2/dhis2-core",
+        repository_identifier="dhis2/dhis2-core",
+        default_branch="master",
+        latest_commit_sha="ffb40bcdb7c9",
+    )
+
+    expr_path = "dhis-2/dhis-api/src/main/java/org/hisp/dhis/expression/Expression.java"
+    DocumentChunk.objects.create(
+        project=project,
+        repository=repo,
+        chunk_id="c-expr-1",
+        document_type="code",
+        language="java",
+        file_path=expr_path,
+        start_line=74,
+        end_line=90,
+        content="public class Expression { private String expression; }",
+        content_hash=hashlib.sha256(b"expr").hexdigest(),
+        metadata={"chunk_role": "parent_context", "source_commit_sha": "ffb40bcdb7c9"},
+        source_location={"file_path": expr_path, "start_line": 74, "end_line": 90, "source_commit_sha": "ffb40bcdb7c9"},
+    )
+
+    gh_requests: list[tuple[str, str]] = []
+
+    def gh_handler(request: httpx.Request) -> httpx.Response:
+        gh_requests.append((request.url.path, str(request.url.params)))
+        if request.url.path == "/repos/dhis2/dhis2-core/commits":
+            assert request.url.params.get("path") == expr_path
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "sha": "9dfe53b779d7abcdef1234567890abcdef123456",
+                        "html_url": "https://github.com/dhis2/dhis2-core/commit/9dfe53b779d7abcdef1234567890abcdef123456",
+                        "author": {"login": "vietnguyen"},
+                        "commit": {
+                            "author": {"name": "Viet Nguyen", "date": "2026-11-11T19:14:11Z"},
+                            "message": "chore: Expression annotation mapping (#25683)",
+                        },
+                    }
+                ],
+            )
+        if request.url.path == "/repos/dhis2/dhis2-core/commits/9dfe53b779d7abcdef1234567890abcdef123456":
+            return httpx.Response(
+                200,
+                json={
+                    "sha": "9dfe53b779d7abcdef1234567890abcdef123456",
+                    "html_url": "https://github.com/dhis2/dhis2-core/commit/9dfe53b779d7abcdef1234567890abcdef123456",
+                    "author": {"login": "vietnguyen"},
+                    "commit": {
+                        "author": {"name": "Viet Nguyen", "date": "2026-11-11T19:14:11Z"},
+                        "committer": {"name": "Viet Nguyen", "date": "2026-11-11T19:14:11Z"},
+                        "message": "chore: Expression annotation mapping (#25683)",
+                    },
+                    "files": [
+                        {
+                            "filename": expr_path,
+                            "status": "modified",
+                            "additions": 2,
+                            "deletions": 1,
+                            "patch": "@@ -46,1 +46,2 @@\n+@Enumerated(EnumType.STRING)\n private MissingValueStrategy missingValueStrategy;",
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(404, json={"message": "Not Found"})
+
+    monkeypatch.setattr(
+        "apps.assistant.services.github_ondemand_service._default_github_client",
+        lambda token: GitHubClient(
+            access_token=token,
+            http_client=httpx.Client(transport=httpx.MockTransport(gh_handler)),
+        ),
+    )
+
+    client = APIClient()
+    client.force_authenticate(user=user)
+
+    # Turn 1: Summary of Expression.java
+    rag_env["state"]["groq_body"] = "Observed in [C1]: Expression is a JPA entity."
+    t1 = client.post(
+        f"/api/assistant/projects/{project.id}/chat/",
+        {"question": "Summarize Expression.java"},
+        format="json",
+    )
+    assert t1.status_code == 201
+    conv_id = t1.json()["conversation"]["id"]
+    assert gh_requests == []
+
+    # Turn 2: Follow-up "when was the last commit in that file" resolves Expression.java and queries commits?path=...
+    rag_env["state"]["groq_body"] = (
+        "The last commit on Expression.java was 9dfe53b779d7 on 2026-11-11T19:14:11Z by Viet Nguyen."
+    )
+    t2 = client.post(
+        f"/api/assistant/projects/{project.id}/chat/",
+        {"question": "when was the last commit in that file", "conversation_id": conv_id},
+        format="json",
+    )
+    assert t2.status_code == 201
+    assert any(path == "/repos/dhis2/dhis2-core/commits" for path, _ in gh_requests)
+    prompt2 = rag_env["state"]["captured_requests"][1]["messages"][-1]["content"]
+    assert "9dfe53b779d7" in prompt2
+    assert "2026-11-11T19:14:11Z" in prompt2
+    assert "Viet Nguyen" in prompt2
+    assert "chore: Expression annotation mapping (#25683)" in prompt2
+
+    # Turn 3: Asking what changed in the last commit on Expression.java fetches & caches the commit diff
+    gh_requests.clear()
+    rag_env["state"]["groq_body"] = "Observed in [C1]: Added @Enumerated(EnumType.STRING)."
+    t3 = client.post(
+        f"/api/assistant/projects/{project.id}/chat/",
+        {"question": "what changed in the last commit on Expression.java", "conversation_id": conv_id},
+        format="json",
+    )
+    assert t3.status_code == 201
+    assert any("9dfe53b779d7" in path for path, _ in gh_requests)
+    prompt3 = rag_env["state"]["captured_requests"][2]["messages"][-1]["content"]
+    assert "@Enumerated(EnumType.STRING)" in prompt3

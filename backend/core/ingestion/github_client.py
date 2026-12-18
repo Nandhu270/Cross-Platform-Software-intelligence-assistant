@@ -303,13 +303,22 @@ class GitHubClient:
         ]
 
     def list_commits(
-        self, owner: str, repo: str, *, branch: str = "", max_items: int = 25
+        self,
+        owner: str,
+        repo: str,
+        *,
+        branch: str = "",
+        path: str = "",
+        max_items: int = 25,
     ) -> list[dict]:
-        """Fetch recent commits on a branch including author, date, message, and URL."""
+        """Fetch recent commits on a branch (optionally filtered by file path) including author, date, message, and URL."""
         per_page = min(max(1, max_items), 100)
         params: dict[str, object] = {"per_page": per_page}
         if branch:
             params["sha"] = branch
+        clean_path = (path or "").strip().lstrip("/")
+        if clean_path:
+            params["path"] = clean_path
         data = self._request(
             "GET",
             f"/repos/{owner}/{repo}/commits",

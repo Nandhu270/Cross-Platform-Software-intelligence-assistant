@@ -81,6 +81,17 @@ _SHOW_CODE_RE = re.compile(
     r"|\b(?:full|entire|complete|whole|all)\s+(?:the\s+)?(?:source\s+)?code\b",
     re.IGNORECASE,
 )
+_FILE_HISTORY_RE = re.compile(
+    r"\b(last\s+commit|latest\s+commit|recent\s+commits?|commit\s+history|commits?\s+(?:on|in|to|for)|"
+    r"when\s+was\b.{0,45}\b(?:commit|modified|changed|updated|edited|touched)|"
+    r"who\s+(?:last\s+)?(?:committed|modified|changed|updated|edited|touched)|"
+    r"last\s+(?:modified|changed|updated|edited|touched)|git\s+log)\b",
+    re.IGNORECASE,
+)
+_FILE_DIFF_RE = re.compile(
+    r"\b(what\s+changed|what\s+was\s+changed|diff|changes\s+(?:in|made)|patch)\b",
+    re.IGNORECASE,
+)
 
 
 def wants_full_code_display(question: str) -> bool:
@@ -161,6 +172,8 @@ def _extract_intents(question: str) -> dict:
             "top committers",
         )
     )
+    wants_file_commits = bool(_FILE_HISTORY_RE.search(q) and (file_paths or bare_filenames))
+    wants_file_diff = bool(_FILE_DIFF_RE.search(q))
     return {
         "pr_numbers": list(dict.fromkeys(pr_numbers)),
         "issue_numbers": list(dict.fromkeys(issue_numbers)),
@@ -172,6 +185,8 @@ def _extract_intents(question: str) -> dict:
         "wants_security": wants_security,
         "wants_collaborators": wants_collaborators,
         "wants_contributors": wants_contributors,
+        "wants_file_commits": wants_file_commits,
+        "wants_file_diff": wants_file_diff,
     }
 
 
@@ -558,6 +573,7 @@ def lookup_and_cache_github_evidence(
             intents["wants_security"],
             intents["wants_collaborators"],
             wants_contributors,
+            intents["wants_file_commits"],
         )
     )
     low_evidence = len(existing_vector_hits) < 2
@@ -756,6 +772,17 @@ def lookup_and_cache_github_evidence(
                 except GitHubClientError:
                     notes.append(f"Branch `{target_branch}` was not found on {repo.repository_identifier}.")
 
+            resolved_history_paths: list[str] = []
+            for hit in existing_vector_hits:
+                h_path = str(((hit.get("payload") or {}).get("file_path")) or "").strip()
+                if not h_path or h_path.startswith("github/"):
+                    continue
+                for tgt in [*intents["file_paths"], *intents["bare_filenames"]]:
+                    clean_tgt = tgt.strip().lstrip("/").lower()
+                    if h_path.lower() == clean_tgt or h_path.lower().endswith(f"/{clean_tgt}"):
+                        if h_path not in resolved_history_paths:
+                            resolved_history_paths.append(h_path)
+
             for fpath in missing_file_paths:
                 if lookups_done >= max_lookups:
                     break
@@ -777,6 +804,8 @@ def lookup_and_cache_github_evidence(
                             qdrant_service=qdrant_service,
                         )
                         collected_hits.extend(_score_code_file_chunks(chunks[:40], project=project))
+                        if fpath not in resolved_history_paths:
+                            resolved_history_paths.append(fpath)
                 except (GitHubClientError, UnsafeRepositoryPathError):
                     continue
 
@@ -815,6 +844,8 @@ def lookup_and_cache_github_evidence(
                             )
                             slice_cap = 40 if len(exact_matches) == 1 else 4
                             collected_hits.extend(_score_code_file_chunks(chunks[:slice_cap], project=project))
+                            if match["path"] not in resolved_history_paths:
+                                resolved_history_paths.append(match["path"])
                     if len(exact_matches) > 1:
                         notes.append(
                             f"Multiple files named `{fname}` matched on GitHub: {', '.join(m['path'] for m in exact_matches)}. "
@@ -822,6 +853,100 @@ def lookup_and_cache_github_evidence(
                         )
                 except (GitHubClientError, UnsafeRepositoryPathError):
                     continue
+
+            # 4b. On-demand per-file commit history (+ optional latest commit diff)
+            file_commits_found = False
+            if intents["wants_file_commits"] and lookups_done < max_lookups:
+                for tgt in [*intents["file_paths"], *intents["bare_filenames"]]:
+                    if not resolved_history_paths and "/" in tgt:
+                        resolved_history_paths.append(tgt.strip().lstrip("/"))
+                for h_path in resolved_history_paths[:1]:
+                    if lookups_done >= max_lookups:
+                        break
+                    lookups_done += 1
+                    try:
+                        file_commits = client.list_commits(
+                            owner,
+                            repo_name,
+                            branch=target_branch or "",
+                            path=h_path,
+                            max_items=5,
+                        )
+                        if file_commits:
+                            file_commits_found = True
+                            commit_lines = []
+                            for c_item in file_commits[:5]:
+                                c_sha = str(c_item.get("sha") or "")
+                                c_obj = c_item.get("commit") if isinstance(c_item.get("commit"), dict) else {}
+                                c_author = c_obj.get("author") if isinstance(c_obj.get("author"), dict) else {}
+                                c_comm = c_obj.get("committer") if isinstance(c_obj.get("committer"), dict) else {}
+                                gh_author = c_item.get("author") if isinstance(c_item.get("author"), dict) else {}
+                                author_name = str(
+                                    c_author.get("name") or gh_author.get("login") or "unknown"
+                                )
+                                c_date = str(c_author.get("date") or c_comm.get("date") or "unknown")
+                                c_msg = str(c_obj.get("message") or "").splitlines()[0][:180]
+                                c_url = str(c_item.get("html_url") or "")
+                                commit_lines.append(
+                                    f"  - {c_sha[:12]} | date={c_date} | author={author_name} | message=\"{c_msg}\" | url={c_url}"
+                                )
+                            notes.append(
+                                f"Latest GitHub commits modifying `{h_path}` on branch `{target_branch or repo.default_branch}` (newest first):\n"
+                                + "\n".join(commit_lines)
+                            )
+
+                            latest_sha = str(file_commits[0].get("sha") or "")
+                            if intents["wants_file_diff"] and latest_sha and lookups_done < max_lookups:
+                                cached_commit = ExternalSourceDocument.objects.filter(
+                                    project=project,
+                                    source_type=ExternalSourceType.COMMIT,
+                                    external_id__istartswith=latest_sha,
+                                ).first() or ExternalSourceDocument.objects.filter(
+                                    project=project,
+                                    source_type=ExternalSourceType.COMMIT,
+                                    external_id__istartswith=f"ondemand:commit-{latest_sha}",
+                                ).first()
+                                if cached_commit is not None:
+                                    c_chunks = list(
+                                        DocumentChunk.objects.filter(external_source=cached_commit).order_by("start_line")
+                                    )
+                                    collected_hits.extend(_chunks_to_rag_hits(c_chunks, project=project))
+                                else:
+                                    lookups_done += 1
+                                    detail = client.get_commit_detail(owner, repo_name, latest_sha)
+                                    if detail and detail.get("sha"):
+                                        c_payload = normalize_commit_payload(
+                                            commit_item=detail,
+                                            branch=target_branch or repo.default_branch,
+                                            detail_item=detail,
+                                        )
+                                        c_meta = c_payload.get("commit") if isinstance(c_payload.get("commit"), dict) else {}
+                                        c_comm = c_meta.get("committer") if isinstance(c_meta.get("committer"), dict) else {}
+                                        c_auth = c_meta.get("author") if isinstance(c_meta.get("author"), dict) else {}
+                                        ts = str(c_comm.get("date") or c_auth.get("date") or "")
+                                        res = ingest_external_source(
+                                            user=user,
+                                            project_id=project.id,
+                                            repository_id=repo.id,
+                                            source_type=ExternalSourceType.COMMIT,
+                                            external_id=f"ondemand:commit-{latest_sha}",
+                                            file_path=f"github/commits/{latest_sha[:12]}.json",
+                                            source_url=str(detail.get("html_url") or ""),
+                                            source_timestamp=ts or None,
+                                            version=latest_sha[:12],
+                                            raw_bytes=json.dumps(c_payload, ensure_ascii=False).encode("utf-8"),
+                                            auto_index=True,
+                                            cache_tier=CacheTier.ON_DEMAND,
+                                            extra_metadata={"branch": target_branch or repo.default_branch},
+                                            embedding_service=embedding_service,
+                                            qdrant_service=qdrant_service,
+                                        )
+                                        c_chunks = list(
+                                            DocumentChunk.objects.filter(external_source=res["source"]).order_by("start_line")
+                                        )
+                                        collected_hits.extend(_chunks_to_rag_hits(c_chunks, project=project))
+                    except GitHubClientError:
+                        continue
 
             # 5. Optional Security Alerts / Collaborators if specifically asked
             if intents["wants_security"] and lookups_done < max_lookups:
@@ -889,6 +1014,7 @@ def lookup_and_cache_github_evidence(
             if (
                 low_evidence
                 and not wants_contributors
+                and not file_commits_found
                 and not matched_targets
                 and not collected_hits
                 and lookups_done < max_lookups
