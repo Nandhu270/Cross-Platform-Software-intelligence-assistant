@@ -674,6 +674,12 @@ def _run_background_index_worker(*, repository_id, user_id) -> None:
             },
             updated_at=timezone.now(),
         )
+        try:
+            from apps.knowledge_graph.services.graph_builder import build_project_knowledge_graph
+
+            build_project_knowledge_graph(user=user, project_id=repository.project_id)
+        except Exception:
+            pass
     except ServiceError as exc:
         Repository.objects.filter(pk=repository_id).update(
             last_error=f"Vector indexing failed: {exc.detail}"[:1000],

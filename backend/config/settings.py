@@ -248,6 +248,15 @@ GITHUB_OAUTH_CLIENT_SECRET = os.getenv("GITHUB_OAUTH_CLIENT_SECRET", "").strip()
 GITHUB_OAUTH_REDIRECT_URI = os.getenv("GITHUB_OAUTH_REDIRECT_URI", "").strip()
 GITHUB_REQUEST_TIMEOUT_SECONDS = parse_int("GITHUB_REQUEST_TIMEOUT_SECONDS", 20)
 
+# Jira Integration (optional for public Jira Cloud/DC instances; configure for private Jira)
+JIRA_BASE_URL = os.getenv("JIRA_BASE_URL", "").strip().rstrip("/")
+JIRA_USER_EMAIL = os.getenv("JIRA_USER_EMAIL", "").strip()
+JIRA_API_TOKEN = os.getenv("JIRA_API_TOKEN", "").strip()
+JIRA_AUTH_TYPE = os.getenv("JIRA_AUTH_TYPE", "auto").strip().lower() or "auto"
+JIRA_MAX_ISSUES_PER_SYNC = parse_int("JIRA_MAX_ISSUES_PER_SYNC", 25)
+JIRA_REQUEST_TIMEOUT_SECONDS = parse_int("JIRA_REQUEST_TIMEOUT_SECONDS", 20)
+JIRA_ON_DEMAND_MAX_LOOKUPS = parse_int("JIRA_ON_DEMAND_MAX_LOOKUPS", 4)
+
 
 # Qdrant & Embedding Provider Configuration
 QDRANT_URL = os.getenv("QDRANT_URL", "").strip().rstrip("/")

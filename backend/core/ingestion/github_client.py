@@ -571,6 +571,34 @@ class GitHubClient:
             if isinstance(item, dict) and item.get("path")
         ]
 
+    def search_issues_and_prs(
+        self, owner: str, repo: str, query: str, *, max_items: int = 5
+    ) -> list[dict]:
+        """Search issues and pull requests in a repository using GitHub Search API."""
+        clean_q = " ".join((query or "").split())[:180]
+        if not clean_q:
+            return []
+        per_page = min(max(1, max_items), 20)
+        data = self._request(
+            "GET",
+            "/search/issues",
+            params={"q": f"{clean_q} repo:{owner}/{repo}", "per_page": per_page},
+        ).json()
+        items = data.get("items") if isinstance(data, dict) else []
+        if not isinstance(items, list):
+            return []
+        return [
+            {
+                "number": int(item.get("number") or 0),
+                "title": str(item.get("title") or ""),
+                "state": str(item.get("state") or ""),
+                "html_url": str(item.get("html_url") or ""),
+                "is_pull_request": bool(item.get("pull_request")),
+            }
+            for item in items[:max_items]
+            if isinstance(item, dict) and item.get("number")
+        ]
+
     def list_collaborators(
         self, owner: str, repo: str, *, max_items: int = 20
     ) -> list[dict]:
@@ -655,6 +683,23 @@ class GitHubClient:
         return self._walk_contents_paginated(
             owner=owner, repo=repo, ref=commit_sha, max_entries=max_entries
         )
+
+    def list_tree_paths_fast(self, owner: str, repo: str, ref: str) -> list[str]:
+        """Return repository blob paths in a single Git Trees API call without recursive folder walks."""
+        target_ref = (ref or "").strip() or "HEAD"
+        data = self._request(
+            "GET",
+            f"/repos/{owner}/{repo}/git/trees/{target_ref}",
+            params={"recursive": "1"},
+        ).json()
+        raw_tree = data.get("tree") if isinstance(data, dict) else []
+        if not isinstance(raw_tree, list):
+            return []
+        return [
+            str(item.get("path") or "")
+            for item in raw_tree
+            if isinstance(item, dict) and item.get("type") == "blob" and item.get("path")
+        ]
 
     def _walk_contents_paginated(
         self, *, owner: str, repo: str, ref: str, max_entries: int

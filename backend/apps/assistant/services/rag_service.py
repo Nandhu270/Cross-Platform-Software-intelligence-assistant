@@ -10,6 +10,7 @@ from rest_framework import status
 from apps.assistant.models import ChatMessage, Conversation, EvidenceStatus, MessageRole
 from apps.assistant.services.conversation_context_service import (
     _find_cached_snippet_for_target,
+    contextualize_followup_query,
     extract_active_conversation_context,
     extract_line_ranges,
     has_anaphoric_or_followup_reference,
@@ -23,6 +24,7 @@ from apps.assistant.services.github_ondemand_service import (
     resolve_file_targets_from_conversation,
     wants_full_code_display,
 )
+from apps.assistant.services.jira_impact_service import lookup_jira_and_impact_evidence
 from apps.ingestion.models import Repository
 from apps.knowledge_base.services import hybrid_search_service
 from apps.knowledge_base.services.embedding_service import EmbeddingService
@@ -32,6 +34,7 @@ from apps.operations.models import AuditOutcome
 from apps.operations.services.audit_service import record_audit_event
 from apps.projects.services.project_service import get_project_for_user
 from config.exceptions import ServiceError
+from core.ingestion.jira_url import extract_jira_issue_keys, extract_jira_urls
 from core.rag.clarification import (
     build_followup_retrieval_query,
     is_clarification_followup,
@@ -579,17 +582,27 @@ def _build_budgeted_rag_request(
     )
     graph_text = _trim_graph_context(graph_context_text, max_chars=3200)
 
-    non_context_chars = (
-        len(question)
-        + len(repo_text)
-        + len(graph_text)
-        + sum(len(t["content"]) for t in trimmed_history)
-        + 2700
-    )
     total_char_cap = max(2200, max_prompt_tokens * 3)
+    desired_context_chars = min(max_context_chars, max(1000, (total_char_cap * 45) // 100))
+
+    def _compute_non_context() -> int:
+        return (
+            len(question)
+            + len(repo_text)
+            + len(graph_text)
+            + sum(len(t["content"]) for t in trimmed_history)
+            + 2700
+        )
+
+    # Prefer trimming older chat turns over starving retrieved code/Jira evidence chunks
+    while trimmed_history and (total_char_cap - _compute_non_context()) < desired_context_chars:
+        trimmed_history.pop(0)
+
+    non_context_chars = _compute_non_context()
+    context_floor = min(800, max_context_chars)
     context_budget = min(
         max_context_chars,
-        max(800, total_char_cap - non_context_chars),
+        max(context_floor, total_char_cap - non_context_chars),
     )
 
     grounded = construct_grounded_context(
@@ -619,7 +632,8 @@ def _build_budgeted_rag_request(
     if est_after_history > max_prompt_tokens:
         graph_text = _trim_graph_context(graph_text, max_chars=900)
         excess_chars = (est_after_history - max_prompt_tokens) * 3 + 180
-        tighter_budget = min(max_context_chars, max(600, len(grounded.context_text) - excess_chars))
+        tighter_floor = min(600, max_context_chars)
+        tighter_budget = min(max_context_chars, max(tighter_floor, len(grounded.context_text) - excess_chars))
         grounded = construct_grounded_context(
             deduped_chunks, max_context_chars=tighter_budget
         )
@@ -727,11 +741,15 @@ def process_project_query(
     active_ctx = extract_active_conversation_context(conversation)
     line_ranges = extract_line_ranges(normalized_question)
     q_intents = _extract_intents(normalized_question)
+    q_jira_keys = extract_jira_issue_keys(normalized_question)
+    q_jira_urls = extract_jira_urls(normalized_question)
     explicit_file_targets = [*q_intents["file_paths"], *q_intents["bare_filenames"]]
     has_explicit_entity = bool(
         explicit_file_targets
         or q_intents["pr_numbers"]
         or q_intents["issue_numbers"]
+        or q_jira_keys
+        or q_jira_urls
         or q_intents["shas"]
         or q_intents["branches"]
     )
@@ -749,30 +767,32 @@ def process_project_query(
         )
     )
     is_anaphoric = has_anaphoric_or_followup_reference(normalized_question)
-    is_short_contextual_followup = (
-        not has_explicit_entity
-        and not is_repo_wide_query
-        and not is_general_followup
-        and len(normalized_question.split()) <= 10
-        and bool(
-            active_ctx["file_paths"]
-            or active_ctx["pr_numbers"]
-            or active_ctx["issue_numbers"]
-            or active_ctx["shas"]
-        )
+    ctx_plan = contextualize_followup_query(
+        question=retrieval_query,
+        active_ctx=active_ctx,
+        project=project,
+        history_turns=history_turns,
+        has_explicit_entity=has_explicit_entity,
+        is_repo_wide=is_repo_wide_query,
+        is_general_followup=is_general_followup,
     )
-    carry_active_context = bool(is_anaphoric or is_code_view_request or is_short_contextual_followup)
-    carried_subject_notes: list[str] = []
+    carry_active_context = bool(
+        is_anaphoric or is_code_view_request or ctx_plan["carry_active_context"]
+    )
+    retrieval_query = ctx_plan["retrieval_query"]
+    carried_subject_notes: list[str] = list(ctx_plan["carried_notes"])
 
     primary_subject = active_ctx.get("primary_subject")
     prefer_non_file_subject = (
         isinstance(primary_subject, tuple)
-        and primary_subject[0] in {"pr", "issue", "commit"}
+        and primary_subject[0] in {"pr", "issue", "jira", "commit"}
         and not line_ranges
     )
 
     if explicit_file_targets:
         resolved_file_targets = explicit_file_targets
+    elif ctx_plan["active_file_targets"] and not prefer_non_file_subject:
+        resolved_file_targets = ctx_plan["active_file_targets"][:1]
     elif (
         carry_active_context
         and active_ctx["file_paths"]
@@ -780,7 +800,8 @@ def process_project_query(
         and not prefer_non_file_subject
     ):
         resolved_file_targets = active_ctx["file_paths"][:1]
-        carried_subject_notes.append(f"Active file in conversation: {resolved_file_targets[0]}")
+        if f"Active file in conversation: {resolved_file_targets[0]}" not in carried_subject_notes:
+            carried_subject_notes.append(f"Active file in conversation: {resolved_file_targets[0]}")
     else:
         resolved_file_targets = (
             resolve_file_targets_from_conversation(retrieval_query, conversation=conversation)
@@ -792,22 +813,6 @@ def process_project_query(
         for tgt in resolved_file_targets:
             if tgt.lower() not in retrieval_query.lower():
                 retrieval_query = f"{retrieval_query} {tgt}".strip()
-    elif carry_active_context and not has_explicit_entity:
-        if active_ctx["pr_numbers"]:
-            pr_tag = f"PR #{active_ctx['pr_numbers'][0]}"
-            if pr_tag.lower() not in retrieval_query.lower():
-                retrieval_query = f"{retrieval_query} {pr_tag}".strip()
-            carried_subject_notes.append(f"Active PR in conversation: {pr_tag}")
-        elif active_ctx["issue_numbers"]:
-            iss_tag = f"Issue #{active_ctx['issue_numbers'][0]}"
-            if iss_tag.lower() not in retrieval_query.lower():
-                retrieval_query = f"{retrieval_query} {iss_tag}".strip()
-            carried_subject_notes.append(f"Active Issue in conversation: {iss_tag}")
-        elif active_ctx["shas"]:
-            sha_tag = active_ctx["shas"][0]
-            if sha_tag.lower() not in retrieval_query.lower():
-                retrieval_query = f"{retrieval_query} {sha_tag}".strip()
-            carried_subject_notes.append(f"Active commit in conversation: {sha_tag}")
 
     code_targets = resolved_file_targets if is_code_view_request else []
 
@@ -866,6 +871,21 @@ def process_project_query(
     if on_demand_hits:
         raw_results.extend(on_demand_hits)
 
+    jira_impact = lookup_jira_and_impact_evidence(
+        user=user,
+        project=project,
+        question=retrieval_query,
+        active_jira_keys=ctx_plan["active_jira_keys"],
+        carried_from_context=carry_active_context,
+        existing_hits=raw_results,
+        embedding_service=resolved_embedder,
+        qdrant_service=resolved_qdrant,
+        candidate_limit=candidate_limit,
+    )
+    jira_hits = jira_impact["extra_hits"]
+    if jira_hits:
+        raw_results.extend(jira_hits)
+
     code_snippets: list[dict] = []
     if is_code_view_request and line_code_snippets:
         code_snippets = line_code_snippets
@@ -889,16 +909,17 @@ def process_project_query(
         )
         code_snippets = [*reused_full, *fetched_full][:2]
 
+    has_jira_focus = bool(jira_impact["active_jira_keys"]) and not is_repo_wide_query
     is_file_focused = bool(
         (matched_file_targets or line_hits or (is_code_view_request and code_snippets))
         and not is_direct_contrib_q
         and not is_contrib_followup
     )
 
-    combined_notes = [*carried_subject_notes, *file_notes, *on_demand_notes]
-    extra_hits_count = len(line_hits) + len(file_hits) + len(on_demand_hits)
+    combined_notes = [*carried_subject_notes, *file_notes, *on_demand_notes, *jira_impact["notes"]]
+    extra_hits_count = len(line_hits) + len(file_hits) + len(on_demand_hits) + len(jira_hits)
     dedup_max_chunks = (
-        max(effective_top_k, min(40, extra_hits_count + 4))
+        max(effective_top_k, min(40, extra_hits_count + 6))
         if extra_hits_count > 0
         else effective_top_k
     )
@@ -909,8 +930,16 @@ def process_project_query(
     )
     graph_context = hybrid_result["graph_context"]
     graph_context_text = format_graph_context_text(graph_context)
+    if jira_impact["jira_context_text"]:
+        graph_context_text = (
+            f"{jira_impact['jira_context_text']}\n\n{graph_context_text}".strip()
+            if graph_context_text
+            else jira_impact["jira_context_text"]
+        )
     if is_file_focused:
         graph_context_text = _trim_graph_context(graph_context_text, max_chars=900)
+    elif has_jira_focus:
+        graph_context_text = _trim_graph_context(graph_context_text, max_chars=1500)
     repository_context_text = _build_repository_context_text(
         project,
         selected_contributor_type=requested_contrib_type if (is_direct_contrib_q or is_contrib_followup) else None,
@@ -922,7 +951,7 @@ def process_project_query(
             else None
         ),
         question_for_scope_check=retrieval_query,
-        compact_for_targeted_file=is_file_focused,
+        compact_for_targeted_file=bool(is_file_focused or has_jira_focus),
     )
     if code_snippets:
         attached_desc = ", ".join(
@@ -974,7 +1003,7 @@ def process_project_query(
 
         if is_413:
             # Automatic fallback retry if actual provider tokenizer exceeded our conservative budget
-            retry_context_chars = max(700, min(max_context_chars // 2, len(grounded.context_text) // 2))
+            retry_context_chars = max(450, min(max_context_chars // 2, len(grounded.context_text) // 2))
             retry_prompt_tokens = max(700, min(max_prompt_tokens // 2, _estimate_prompt_tokens(messages) // 2))
             retry_configured_max = min(configured_max_tokens, 1536)
         else:

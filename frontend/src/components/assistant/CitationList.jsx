@@ -148,7 +148,13 @@ function BundledSourceRow({ bundle }) {
           rel="noopener noreferrer"
           className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-indigo-300 hover:border-indigo-500/60 hover:bg-indigo-950/60 hover:text-indigo-200 transition"
         >
-          <span>GitHub</span>
+          <span>
+            {bundle.documentType === 'jira_issue'
+              ? 'Jira'
+              : bundle.githubUrl.includes('github.com')
+                ? 'GitHub'
+                : 'Source'}
+          </span>
           <span aria-hidden="true">↗</span>
         </a>
       )}

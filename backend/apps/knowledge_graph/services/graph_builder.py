@@ -498,6 +498,173 @@ def _link_text_references(
                 )
 
 
+def _tokenize_technical_terms(text: str) -> set[str]:
+    """Extract lowercase technical tokens including split CamelCase/snake_case sub-words."""
+    stop = {
+        "the", "and", "for", "with", "from", "that", "this", "when", "into", "should",
+        "need", "needs", "change", "file", "files", "issue", "jira", "bug", "task",
+        "error", "failed", "failure", "status", "priority", "description", "summary",
+        "open", "closed", "resolved", "created", "updated", "java", "python", "json",
+    }
+    tokens: set[str] = set()
+    for raw in re.findall(r"[A-Za-z][A-Za-z0-9_]{2,}", text or ""):
+        low = raw.lower()
+        if low not in stop and len(low) >= 3:
+            tokens.add(low)
+        # Split CamelCase sub-parts (e.g. RouteService -> route, service)
+        camel_parts = re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z]|$)", raw)
+        for part in camel_parts:
+            p = part.lower()
+            if len(p) >= 4 and p not in stop:
+                tokens.add(p)
+        for part in raw.split("_"):
+            p = part.lower()
+            if len(p) >= 4 and p not in stop:
+                tokens.add(p)
+    return tokens
+
+
+def _link_issue_candidate_targets(
+    *,
+    acc: _GraphAccumulator,
+    issue_ent: GraphEntity,
+    text: str,
+    source_doc_id: str,
+    source_file_path: str,
+    source_chunks: list[str],
+    exact_file_paths: set[str],
+    file_entities: dict[str, GraphEntity],
+    file_by_basename: dict[str, list[tuple[str, GraphEntity]]],
+    symbol_entities_by_name: dict[str, list[GraphEntity]],
+    symbol_owner_file: dict[str, str],
+) -> set[str]:
+    """Infer candidate codebase files/symbols for a Jira/GitHub issue (explicitly marked inferred)."""
+    candidate_paths: set[str] = set(exact_file_paths)
+    if not text:
+        return candidate_paths
+
+    # 1. Exact filename basename mentions (e.g. RouteService.java) & ClassName mentions matching filename stem (e.g. DorisSqlBuilder -> DorisSqlBuilder.java)
+    file_by_stem: dict[str, list[tuple[str, GraphEntity]]] = {}
+    for base_lower, pairs in file_by_basename.items():
+        stem = base_lower.rsplit(".", 1)[0] if "." in base_lower else base_lower
+        file_by_stem.setdefault(stem, []).extend(pairs)
+
+    mentioned_basenames = set(re.findall(r"\b([A-Za-z0-9_.\-]+\.[A-Za-z0-9]{1,8})\b", text))
+    for base in mentioned_basenames:
+        matches = file_by_basename.get(base.lower()) or []
+        for fpath, f_ent in matches[:3]:
+            if fpath in exact_file_paths:
+                continue
+            candidate_paths.add(fpath)
+            conf = 0.85 if len(matches) == 1 else 0.70
+            acc.record_edge(
+                source=issue_ent,
+                target=f_ent,
+                relation_type=RelationType.REFERENCES,
+                is_inferred=True,
+                confidence=conf,
+                inference_source="heuristic_basename_mention",
+                evidence_item={
+                    "document_id": source_doc_id,
+                    "file_path": fpath,
+                    "excerpt": f"Issue mentions filename '{base}'",
+                },
+                chunk_ids=source_chunks,
+            )
+
+    mentioned_classes = set(re.findall(r"\b([A-Z][a-z0-9]+(?:[A-Z][A-Za-z0-9]*)+)\b", text))
+    for cls_name in mentioned_classes:
+        stem_matches = file_by_stem.get(cls_name.lower()) or []
+        for fpath, f_ent in stem_matches[:2]:
+            if fpath in candidate_paths:
+                continue
+            candidate_paths.add(fpath)
+            acc.record_edge(
+                source=issue_ent,
+                target=f_ent,
+                relation_type=RelationType.REFERENCES,
+                is_inferred=True,
+                confidence=0.82 if len(stem_matches) == 1 else 0.68,
+                inference_source="heuristic_class_filename_match",
+                evidence_item={
+                    "document_id": source_doc_id,
+                    "file_path": fpath,
+                    "excerpt": f"Issue mentions class '{cls_name}' matching {fpath}",
+                },
+                chunk_ids=source_chunks,
+            )
+
+    # 2. Explicit Symbol / Class / Method name mentions -> link Symbol & defining File
+    text_identifiers = set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]{3,}\b", text))
+    for tok in text_identifiers:
+        syms = symbol_entities_by_name.get(tok) or []
+        if 1 <= len(syms) <= 2:
+            for sym_ent in syms:
+                acc.record_edge(
+                    source=issue_ent,
+                    target=sym_ent,
+                    relation_type=RelationType.REFERENCES,
+                    is_inferred=True,
+                    confidence=0.75 if len(syms) == 1 else 0.60,
+                    inference_source="heuristic_symbol_mention",
+                    evidence_item={
+                        "document_id": source_doc_id,
+                        "file_path": str((sym_ent.metadata or {}).get("file_path") or source_file_path),
+                        "excerpt": f"Issue mentions symbol '{tok}'",
+                    },
+                    chunk_ids=source_chunks,
+                )
+                owner_fp = symbol_owner_file.get(sym_ent.canonical_key, "")
+                if owner_fp and owner_fp in file_entities and owner_fp not in exact_file_paths:
+                    candidate_paths.add(owner_fp)
+                    acc.record_edge(
+                        source=issue_ent,
+                        target=file_entities[owner_fp],
+                        relation_type=RelationType.REFERENCES,
+                        is_inferred=True,
+                        confidence=0.72 if len(syms) == 1 else 0.58,
+                        inference_source="heuristic_symbol_file_match",
+                        evidence_item={
+                            "document_id": source_doc_id,
+                            "file_path": owner_fp,
+                            "excerpt": f"Symbol '{tok}' defined in {owner_fp}",
+                        },
+                        chunk_ids=source_chunks,
+                    )
+
+    # 3. Lexical / domain token overlap against codebase paths when issue has < 3 explicit matches
+    issue_terms = _tokenize_technical_terms(text)
+    if issue_terms and len(candidate_paths) < 5:
+        scored_files: list[tuple[int, list[str], str, GraphEntity]] = []
+        for fpath, f_ent in file_entities.items():
+            if fpath in candidate_paths:
+                continue
+            path_terms = _tokenize_technical_terms(fpath.replace("/", " ").replace(".", " "))
+            overlap = sorted(issue_terms & path_terms)
+            if len(overlap) >= 2:
+                scored_files.append((len(overlap), overlap[:5], fpath, f_ent))
+        scored_files.sort(key=lambda row: row[0], reverse=True)
+        for score_cnt, matched_terms, fpath, f_ent in scored_files[:5]:
+            candidate_paths.add(fpath)
+            conf = min(0.75, 0.50 + 0.06 * score_cnt)
+            acc.record_edge(
+                source=issue_ent,
+                target=f_ent,
+                relation_type=RelationType.REFERENCES,
+                is_inferred=True,
+                confidence=round(conf, 2),
+                inference_source="heuristic_jira_code_impact_match",
+                evidence_item={
+                    "document_id": source_doc_id,
+                    "file_path": fpath,
+                    "excerpt": f"Matched issue terms: {', '.join(matched_terms)}",
+                },
+                chunk_ids=source_chunks,
+            )
+
+    return candidate_paths
+
+
 def build_project_knowledge_graph(
     *,
     user,
@@ -980,21 +1147,57 @@ def _build_project_graph_atomic(*, project, storage_backend: StorageBackend) -> 
         "pull_request": EntityType.PULL_REQUEST,
         "commit": EntityType.COMMIT,
     }
+    file_by_basename: dict[str, list[tuple[str, GraphEntity]]] = {}
+    for fpath, f_ent in file_entities.items():
+        base = fpath.rsplit("/", 1)[-1].lower()
+        file_by_basename.setdefault(base, []).append((fpath, f_ent))
+
+    symbol_owner_file: dict[str, str] = {}
+    for sym_list in symbol_entities_by_name.values():
+        for sym_ent in sym_list:
+            fp = str((sym_ent.metadata or {}).get("file_path") or "")
+            if fp:
+                symbol_owner_file[sym_ent.canonical_key] = fp
+
     issue_related_files: dict[str, set[str]] = {}
     commit_pr_modified_files: list[tuple[GraphEntity, str, str, set[str], list[str]]] = []
+    pending_issue_links: list[tuple[GraphEntity, str, str, str, list[str]]] = []
 
     for ext in external_sources:
         ext_chunks = ext_chunks_map.get(ext.id, [])
         ext_chunk_ids = [c.chunk_id for c in ext_chunks]
-        ent_type = source_type_to_entity.get(ext.source_type, EntityType.DOCUMENT)
+        is_ondemand_code = (
+            str(ext.external_id or "").startswith("ondemand:file:")
+            or (ext.source_type not in source_type_to_entity and ext.document_type in {"code", "test"})
+        )
+        if is_ondemand_code:
+            ent_type = EntityType.TEST if is_test_file_path(ext.file_path) else EntityType.FILE
+        else:
+            ent_type = source_type_to_entity.get(ext.source_type, EntityType.DOCUMENT)
         payload = ext.parsed_payload or {}
         meta = payload.get("source_metadata") or {}
+        clean_ext_file_path = ext.file_path
+        if is_ondemand_code:
+            if ext_chunks and ext_chunks[0].file_path:
+                clean_ext_file_path = ext_chunks[0].file_path
+            else:
+                branch_prefix = str(meta.get("branch") or (ext.repository.default_branch if ext.repository else "") or "").strip()
+                if branch_prefix and clean_ext_file_path.startswith(f"{branch_prefix}:"):
+                    clean_ext_file_path = clean_ext_file_path[len(branch_prefix) + 1 :]
 
         ent = acc.upsert_entity(
             entity_type=ent_type,
-            canonical_key=f"ext:{ext.source_type}:{ext.external_id}",
-            name=ext.title or ext.external_id,
-            qualified_name=f"{ext.source_type}:{ext.external_id} ({ext.title})",
+            canonical_key=(
+                f"ondemand_file:{ext.repository_id or project.id}:{clean_ext_file_path}"
+                if is_ondemand_code
+                else f"ext:{ext.source_type}:{ext.external_id}"
+            ),
+            name=PurePosixPath(clean_ext_file_path).name if is_ondemand_code else (ext.title or ext.external_id),
+            qualified_name=(
+                clean_ext_file_path
+                if is_ondemand_code
+                else f"{ext.source_type}:{ext.external_id} ({ext.title})"
+            ),
             repository=ext.repository,
             external_source=ext,
             source_file_id=str(ext.id),
@@ -1003,7 +1206,7 @@ def _build_project_graph_atomic(*, project, storage_backend: StorageBackend) -> 
                 "external_id": ext.external_id,
                 "source_type": ext.source_type,
                 "source_url": ext.source_url,
-                "file_path": ext.file_path,
+                "file_path": clean_ext_file_path,
                 "permissions": ext.permissions or {},
                 "version": ext.version,
             },
@@ -1017,8 +1220,38 @@ def _build_project_graph_atomic(*, project, storage_backend: StorageBackend) -> 
             chunk_ids=ext_chunk_ids,
         )
 
+        if is_ondemand_code and clean_ext_file_path:
+            file_entities.setdefault(clean_ext_file_path, ent)
+            base_lower = clean_ext_file_path.rsplit("/", 1)[-1].lower()
+            file_by_basename.setdefault(base_lower, []).append((clean_ext_file_path, ent))
+            for sym in payload.get("symbols") or []:
+                sym_name = str(sym.get("name") or "").strip()
+                if sym_name:
+                    sym_ent = acc.upsert_entity(
+                        entity_type=EntityType.SYMBOL,
+                        canonical_key=f"sym:{ext.id}:{sym.get('qualified_name') or sym_name}:{sym.get('start_line') or 1}",
+                        name=sym_name,
+                        qualified_name=str(sym.get("qualified_name") or sym_name),
+                        repository=ext.repository,
+                        external_source=ext,
+                        source_file_id=str(ext.id),
+                        chunk_ids=ext_chunk_ids,
+                        metadata={"file_path": clean_ext_file_path, "kind": sym.get("kind", "")},
+                    )
+                    symbol_entities_by_name.setdefault(sym_name, []).append(sym_ent)
+                    symbol_owner_file[sym_ent.canonical_key] = clean_ext_file_path
+                    acc.record_edge(
+                        source=ent,
+                        target=sym_ent,
+                        relation_type=RelationType.DEFINES,
+                        inference_source="deterministic_ast_symbol",
+                        evidence_item={"file_path": clean_ext_file_path, "symbol": sym_name},
+                        chunk_ids=ext_chunk_ids,
+                    )
+            continue
+
         if ent_type == EntityType.ISSUE:
-            issue_key = str(meta.get("issue_key") or ext.external_id).upper()
+            issue_key = str(meta.get("issue_key") or ext.external_id.removeprefix("jira:")).upper()
             issue_entities[issue_key] = ent
         elif ent_type == EntityType.PULL_REQUEST:
             pr_num = str(meta.get("pr_number") or ext.external_id).lstrip("#")
@@ -1038,7 +1271,15 @@ def _build_project_graph_atomic(*, project, storage_backend: StorageBackend) -> 
                 schema_entities=schema_entities,
             )
 
-        combined_text = "\n".join(c.content for c in ext_chunks)
+        extra_header_parts = [
+            str(ext.title or ""),
+            str(meta.get("head_branch") or ""),
+            str(meta.get("summary") or ""),
+            " ".join(str(comp) for comp in (meta.get("components") or [])),
+        ]
+        combined_text = "\n".join(
+            [*[p for p in extra_header_parts if p], *[c.content for c in ext_chunks]]
+        )
         if ent_type == EntityType.DOCUMENT:
             doc_records_context.append(
                 (ent, str(ext.id), ext.file_path, combined_text, ext_chunk_ids)
@@ -1047,9 +1288,25 @@ def _build_project_graph_atomic(*, project, storage_backend: StorageBackend) -> 
             external_records_context.append((ent, combined_text, ext, ext_chunk_ids))
 
         if ent_type == EntityType.ISSUE:
-            referenced_paths = {fp for fp in file_entities if fp in combined_text}
-            if referenced_paths:
-                issue_related_files[ent.canonical_key] = referenced_paths
+            pending_issue_links.append((ent, combined_text, str(ext.id), ext.file_path, ext_chunk_ids))
+
+    for ent, combined_text, ext_doc_id, ext_path, ext_chunk_ids in pending_issue_links:
+        referenced_paths = {fp for fp in file_entities if fp in combined_text}
+        candidate_paths = _link_issue_candidate_targets(
+            acc=acc,
+            issue_ent=ent,
+            text=combined_text,
+            source_doc_id=ext_doc_id,
+            source_file_path=ext_path,
+            source_chunks=ext_chunk_ids,
+            exact_file_paths=referenced_paths,
+            file_entities=file_entities,
+            file_by_basename=file_by_basename,
+            symbol_entities_by_name=symbol_entities_by_name,
+            symbol_owner_file=symbol_owner_file,
+        )
+        if candidate_paths:
+            issue_related_files[ent.canonical_key] = candidate_paths
 
     # Link PR/Commit MODIFIES -> File, plus deterministic REFERENCES/FIXES and inferred FIXES
     for ent, combined_text, ext, ext_chunk_ids in external_records_context:

@@ -8,6 +8,7 @@ import { AppLayout } from '../components/layout/AppLayout';
 import { ConnectRepositoryForm } from '../components/repositories/ConnectRepositoryForm';
 import { GitHubConnectionCard } from '../components/repositories/GitHubConnectionCard';
 import { RepositoryList } from '../components/repositories/RepositoryList';
+import { JiraIntegrationSection } from '../components/jira/JiraIntegrationSection';
 import { extractApiError } from '../utils/validators';
 
 export function ConnectRepositoryPage() {
@@ -138,12 +139,12 @@ export function ConnectRepositoryPage() {
             ← Back to project
           </Link>
           <h1 className="mt-2 text-2xl font-semibold text-white">
-            Connect Repository
+            Connect Repositories &amp; Jira
           </h1>
           <p className="mt-1 text-sm text-slate-400">
             {project
-              ? `Ingest source repositories into ${project.name} (${project.organization_name}).`
-              : 'Connect a GitHub repository to ingest source content.'}
+              ? `Ingest GitHub repositories and Jira issues into ${project.name} (${project.organization_name}) and build their cross-source Knowledge Graph.`
+              : 'Connect GitHub repositories and Jira links to ingest source content.'}
           </p>
         </div>
 
@@ -186,6 +187,8 @@ export function ConnectRepositoryPage() {
                 onSync={handleSync}
               />
             </section>
+
+            <JiraIntegrationSection projectId={projectId} canEdit={canIngest} />
           </div>
         )}
       </div>

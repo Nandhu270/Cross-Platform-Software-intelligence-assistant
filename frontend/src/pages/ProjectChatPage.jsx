@@ -261,6 +261,7 @@ export function ProjectChatPage() {
                     {[
                       'What languages and architecture does this project use?',
                       'Summarize the most recently merged pull request',
+                      'Which files need to change for the active Jira issue?',
                       'Who are the top contributors?',
                     ].map((starter) => (
                       <button

@@ -2,6 +2,7 @@
 
 import json
 
+from core.ingestion.jira_client import extract_adf_text
 from core.parsing.interfaces import BaseDocumentParser
 from core.parsing.models import ParseErrorRecord, ParsedImport, ParsedSymbol, ParseResult
 
@@ -65,7 +66,7 @@ class JiraIssueParser(BaseDocumentParser):
         issue_key = str(data.get("key") or fields.get("issue_key") or data.get("issue_id") or document_id)
         issue_id = str(data.get("id") or fields.get("issue_id") or issue_key)
         summary = str(fields.get("summary") or fields.get("title") or issue_key)
-        description = str(fields.get("description") or "")
+        description = extract_adf_text(fields.get("description"))
         status_raw = fields.get("status")
         issue_status = (
             str(status_raw.get("name") or "")
@@ -85,6 +86,56 @@ class JiraIssueParser(BaseDocumentParser):
             else str(issue_type_raw or "Task")
         )
         labels = [str(lbl) for lbl in (fields.get("labels") or [])]
+        components = [
+            str(comp.get("name") or comp) if isinstance(comp, dict) else str(comp)
+            for comp in (fields.get("components") or [])
+            if comp
+        ]
+        fix_versions = [
+            str(ver.get("name") or ver) if isinstance(ver, dict) else str(ver)
+            for ver in (fields.get("fixVersions") or fields.get("fix_versions") or [])
+            if ver
+        ]
+        project_raw = fields.get("project")
+        jira_project_key = (
+            str(project_raw.get("key") or "")
+            if isinstance(project_raw, dict)
+            else (issue_key.split("-", 1)[0] if "-" in issue_key else "")
+        )
+        assignee_raw = fields.get("assignee")
+        assignee = (
+            str(assignee_raw.get("displayName") or assignee_raw.get("name") or "")
+            if isinstance(assignee_raw, dict)
+            else str(assignee_raw or "")
+        )
+        reporter_raw = fields.get("reporter")
+        reporter = (
+            str(reporter_raw.get("displayName") or reporter_raw.get("name") or "")
+            if isinstance(reporter_raw, dict)
+            else str(reporter_raw or "")
+        )
+        parent_raw = fields.get("parent")
+        parent_key = (
+            str(parent_raw.get("key") or "")
+            if isinstance(parent_raw, dict)
+            else str(parent_raw or "")
+        )
+        issue_links = []
+        for link in fields.get("issuelinks") or []:
+            if not isinstance(link, dict):
+                continue
+            link_type = (link.get("type") or {})
+            for direction_key, label_dir in (
+                ("inwardIssue", link_type.get("inward") or "relates to"),
+                ("outwardIssue", link_type.get("outward") or "relates to"),
+            ):
+                target_issue = link.get(direction_key)
+                if isinstance(target_issue, dict) and target_issue.get("key"):
+                    t_fields = target_issue.get("fields") or {}
+                    issue_links.append(
+                        f"{label_dir} {target_issue['key']}: {t_fields.get('summary') or ''}".strip(": ")
+                    )
+
         source_url = str(data.get("url") or fields.get("source_url") or data.get("self") or meta.get("source_url") or "")
         created_at = str(fields.get("created") or fields.get("created_at") or meta.get("source_timestamp") or "")
         updated_at = str(fields.get("updated") or fields.get("updated_at") or created_at)
@@ -102,7 +153,7 @@ class JiraIssueParser(BaseDocumentParser):
                     if isinstance(author_val, dict)
                     else str(author_val or "")
                 )
-                body = str(c.get("body") or "").strip()
+                body = extract_adf_text(c.get("body")).strip()
                 if body:
                     comments.append(
                         {
@@ -118,6 +169,7 @@ class JiraIssueParser(BaseDocumentParser):
             {
                 "issue_id": issue_id,
                 "issue_key": issue_key,
+                "jira_project_key": jira_project_key,
                 "title": summary,
                 "summary": summary,
                 "description": description,
@@ -125,6 +177,12 @@ class JiraIssueParser(BaseDocumentParser):
                 "priority": priority,
                 "issue_type": issue_type,
                 "labels": labels,
+                "components": components,
+                "fix_versions": fix_versions,
+                "assignee": assignee,
+                "reporter": reporter,
+                "parent_key": parent_key,
+                "issue_links": issue_links,
                 "comments": comments,
                 "source_url": source_url,
                 "created_at": created_at,

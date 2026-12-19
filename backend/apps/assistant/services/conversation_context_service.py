@@ -10,7 +10,13 @@ from apps.assistant.services.github_ondemand_service import (
     fetch_full_file_source_for_chat,
 )
 from apps.ingestion.models import Repository, RepositoryProvider
-from apps.knowledge_base.models import CacheTier, DocumentChunk
+from apps.knowledge_base.models import (
+    CacheTier,
+    DocumentChunk,
+    ExternalSourceDocument,
+    ExternalSourceType,
+)
+from core.ingestion.jira_url import extract_jira_issue_keys
 from core.rag.context_builder import build_github_citation_url
 
 _LINE_RANGE_RE = re.compile(
@@ -22,11 +28,40 @@ _LINE_RANGE_RE = re.compile(
 _ANAPHORIC_FOLLOWUP_RE = re.compile(
     r"\b(this\s+file|that\s+file|the\s+file|this\s+class|that\s+class|this\s+method|that\s+method|"
     r"this\s+pr|that\s+pr|the\s+pr|this\s+pull\s+request|that\s+pull\s+request|"
-    r"this\s+issue|that\s+issue|this\s+commit|that\s+commit|this\s+repo|that\s+repo|"
-    r"in\s+it|of\s+it|from\s+it|about\s+it|(?:did|does|was|were|is|has|had)\s+it|it\s+change|"
+    r"this\s+issue|that\s+issue|this\s+jira|that\s+jira|this\s+ticket|that\s+ticket|"
+    r"this\s+commit|that\s+commit|this\s+repo|that\s+repo|"
+    r"in\s+it|of\s+it|from\s+it|about\s+it|for\s+it|(?:did|does|was|were|is|has|had)\s+it|it\s+change|"
     r"its\s+methods|its\s+fields|those\s+lines|these\s+lines|"
-    r"rest\s+of\s+the\s+file|remaining\s+methods|more\s+methods)\b",
+    r"(?:in\s+)?wh(?:ich|uch|ch)\s+files?\b|(?:need|needs|should|must|have)\s+to\s+(?:do\s+(?:the\s+)?)?change|"
+    r"what\s+about\s+(?:the\s+)?tests?|rest\s+of\s+the\s+file|remaining\s+methods|more\s+methods)\b",
     re.IGNORECASE,
+)
+
+_TOPIC_RESET_OR_REPO_WIDE_RE = re.compile(
+    r"\b(languages?|latest\s+commit|last\s+commit|recent\s+prs?|recent\s+pull\s+requests?|"
+    r"branches|releases|contributors?|top\s+authors?|repo(?:sitory)?\s+overview|"
+    r"project\s+architecture|new\s+topic|unrelated|different\s+question|switch\s+topic)\b",
+    re.IGNORECASE,
+)
+
+_CODE_HINT_METHOD_RE = re.compile(r"\b([A-Z][A-Za-z0-9_]{2,})\.([a-zA-Z_][A-Za-z0-9_]{2,})\b")
+_PASCAL_CLASS_RE = re.compile(r"\b([A-Z][a-z0-9]+(?:[A-Z][A-Za-z0-9]*)+)\b")
+_CONTEXT_STOP_IDENTIFIERS = frozenset(
+    {
+        "GitHub",
+        "JavaScript",
+        "TypeScript",
+        "PostgreSQL",
+        "MySQL",
+        "OpenAPI",
+        "Atlassian",
+        "Markdown",
+        "Apache",
+        "MaxValue",
+        "Connected",
+        "Observed",
+        "Inferred",
+    }
 )
 
 
@@ -62,6 +97,7 @@ def extract_active_conversation_context(conversation) -> dict:
         "file_paths": [],
         "pr_numbers": [],
         "issue_numbers": [],
+        "jira_issue_keys": [],
         "shas": [],
         "branches": [],
         "cached_snippets": {},
@@ -70,15 +106,17 @@ def extract_active_conversation_context(conversation) -> dict:
     if conversation is None:
         return empty
 
-    recent_msgs = list(conversation.messages.order_by("-created_at")[:8])
+    recent_msgs = list(conversation.messages.order_by("-created_at")[:16])
     file_paths: list[str] = []
     pr_numbers: list[int] = []
     issue_numbers: list[int] = []
+    jira_issue_keys: list[str] = []
     shas: list[str] = []
     branches: list[str] = []
     cached_snippets: dict[str, dict] = {}
     last_subject_question = ""
     primary_subject: tuple[str, str] | None = None
+    user_primary_subject: tuple[str, str] | None = None
 
     for msg in recent_msgs:
         is_user_msg = getattr(msg, "role", "") == "user"
@@ -125,6 +163,12 @@ def extract_active_conversation_context(conversation) -> dict:
                     issue_numbers.append(int(issue_val))
                 if primary_subject is None:
                     primary_subject = ("issue", issue_val)
+            elif "-" in issue_val:
+                jkey = issue_val.upper()
+                if jkey not in jira_issue_keys:
+                    jira_issue_keys.append(jkey)
+                if primary_subject is None:
+                    primary_subject = ("jira", jkey)
             if sha_val:
                 if sha_val not in shas:
                     shas.append(sha_val)
@@ -138,23 +182,28 @@ def extract_active_conversation_context(conversation) -> dict:
             for p in [*intents["file_paths"], *intents["bare_filenames"]]:
                 if p not in file_paths:
                     file_paths.append(p)
-                if primary_subject is None:
-                    primary_subject = ("file", p)
+                if user_primary_subject is None:
+                    user_primary_subject = ("file", p)
         for pr_n in intents["pr_numbers"]:
             if pr_n not in pr_numbers:
                 pr_numbers.append(pr_n)
-            if is_user_msg and primary_subject is None:
-                primary_subject = ("pr", str(pr_n))
+            if is_user_msg and user_primary_subject is None:
+                user_primary_subject = ("pr", str(pr_n))
         for iss_n in intents["issue_numbers"]:
             if iss_n not in issue_numbers:
                 issue_numbers.append(iss_n)
-            if is_user_msg and primary_subject is None:
-                primary_subject = ("issue", str(iss_n))
+            if is_user_msg and user_primary_subject is None:
+                user_primary_subject = ("issue", str(iss_n))
+        for jkey in extract_jira_issue_keys(getattr(msg, "content", "") or ""):
+            if jkey not in jira_issue_keys:
+                jira_issue_keys.append(jkey)
+            if is_user_msg and user_primary_subject is None:
+                user_primary_subject = ("jira", jkey)
         for sha in intents["shas"]:
             if sha not in shas:
                 shas.append(sha)
-            if is_user_msg and primary_subject is None:
-                primary_subject = ("commit", sha)
+            if is_user_msg and user_primary_subject is None:
+                user_primary_subject = ("commit", sha)
         for b in intents["branches"]:
             if b not in branches:
                 branches.append(b)
@@ -167,20 +216,219 @@ def extract_active_conversation_context(conversation) -> dict:
                 or intents["bare_filenames"]
                 or intents["pr_numbers"]
                 or intents["issue_numbers"]
+                or jira_issue_keys
                 or intents["shas"]
             )
         ):
             last_subject_question = (msg.content or "").strip()
 
+    effective_primary = user_primary_subject or primary_subject
     return {
         "file_paths": file_paths[:5],
         "pr_numbers": pr_numbers[:3],
         "issue_numbers": issue_numbers[:3],
+        "jira_issue_keys": jira_issue_keys[:3],
         "shas": shas[:3],
         "branches": branches[:2],
         "cached_snippets": cached_snippets,
         "last_subject_question": last_subject_question,
-        "primary_subject": primary_subject,
+        "primary_subject": effective_primary,
+    }
+
+
+def extract_technical_search_anchors(text: str, *, limit: int = 8) -> list[str]:
+    """Extract ordered Class.method, PascalCase class names, and filenames from prose/code."""
+    anchors: list[str] = []
+    seen: set[str] = set()
+
+    def _add(tok: str) -> None:
+        clean = (tok or "").strip()
+        low = clean.lower()
+        if not clean or len(clean) < 3 or low in seen or clean in _CONTEXT_STOP_IDENTIFIERS:
+            return
+        seen.add(low)
+        anchors.append(clean)
+
+    for m in _CODE_HINT_METHOD_RE.finditer(text or ""):
+        _add(m.group(1))
+        _add(m.group(2))
+    for m in _PASCAL_CLASS_RE.finditer(text or ""):
+        _add(m.group(1))
+    for m in re.findall(r"\b[A-Za-z0-9_.\-]+\.(?:java|py|js|jsx|ts|tsx|go|kt|sql|yaml|yml)\b", text or "", re.IGNORECASE):
+        _add(m)
+    return anchors[:limit]
+
+
+_STANDALONE_NEW_TOPIC_RE = re.compile(
+    r"^(?:how\s+(?:does|do|is|are)|explain|what\s+(?:is|are)|tell\s+me\s+about|describe|summarize)\b",
+    re.IGNORECASE,
+)
+_FOLLOWUP_REFERENT_RE = re.compile(
+    r"\b(it|its|this|that|these|those|above|previous|earlier|same|also|too|change|modify|fix|test|tests|file|files)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_unrelated_new_topic(question: str, active_ctx: dict, history_turns: list[dict]) -> bool:
+    """Detect when a user cleanly starts an unrelated standalone question rather than continuing the prior subject."""
+    clean_q = (question or "").strip()
+    words = clean_q.split()
+    if len(words) < 5 or not _STANDALONE_NEW_TOPIC_RE.match(clean_q):
+        return False
+    if _ANAPHORIC_FOLLOWUP_RE.search(clean_q):
+        return False
+    # Pronouns/referents (except generic "this project" / "in this repository") indicate continuity
+    cleaned_no_proj = re.sub(r"\bthis\s+(?:project|repo|repository|app|codebase)\b", "", clean_q, flags=re.IGNORECASE)
+    if _FOLLOWUP_REFERENT_RE.search(cleaned_no_proj):
+        return False
+
+    q_terms = {
+        w.lower()
+        for w in re.findall(r"[A-Za-z][A-Za-z0-9_]{3,}", cleaned_no_proj)
+        if w.lower() not in {"how", "does", "what", "explain", "tell", "about", "describe", "work", "works", "used"}
+    }
+    if not q_terms:
+        return False
+
+    ctx_blob = " ".join(
+        [
+            " ".join(t.get("content") or "" for t in history_turns[-2:]),
+            " ".join(active_ctx.get("jira_issue_keys") or []),
+            " ".join(active_ctx.get("file_paths") or []),
+            str((active_ctx.get("primary_subject") or ("", ""))[1]),
+        ]
+    ).lower()
+    return not any(term in ctx_blob for term in q_terms)
+
+
+def contextualize_followup_query(
+    *,
+    question: str,
+    active_ctx: dict,
+    project,
+    history_turns: list[dict],
+    has_explicit_entity: bool,
+    is_repo_wide: bool,
+    is_general_followup: bool,
+) -> dict:
+    """Carry active subject/entities cleanly and rewrite follow-up queries without arbitrary word caps."""
+    clean_q = (question or "").strip()
+    is_topic_reset = bool(_TOPIC_RESET_OR_REPO_WIDE_RE.search(clean_q)) or _is_unrelated_new_topic(
+        clean_q, active_ctx, history_turns
+    )
+    has_any_subject = bool(
+        active_ctx.get("primary_subject")
+        or active_ctx.get("jira_issue_keys")
+        or active_ctx.get("pr_numbers")
+        or active_ctx.get("file_paths")
+        or active_ctx.get("issue_numbers")
+        or active_ctx.get("shas")
+    )
+    has_prior_history = bool(history_turns)
+
+    carry = bool(
+        not has_explicit_entity
+        and not is_repo_wide
+        and not is_topic_reset
+        and not is_general_followup
+        and (has_any_subject or has_prior_history)
+    )
+
+    rewritten = clean_q
+    notes: list[str] = []
+    active_jira_keys: list[str] = []
+    active_file_targets: list[str] = []
+
+    if not carry:
+        return {
+            "carry_active_context": False,
+            "retrieval_query": rewritten,
+            "carried_notes": notes,
+            "active_jira_keys": active_jira_keys,
+            "active_file_targets": active_file_targets,
+        }
+
+    primary_subject = active_ctx.get("primary_subject")
+    subject_kind = primary_subject[0] if isinstance(primary_subject, tuple) and len(primary_subject) == 2 else ""
+    subject_val = primary_subject[1] if isinstance(primary_subject, tuple) and len(primary_subject) == 2 else ""
+
+    if subject_kind == "jira" or (not subject_kind and active_ctx.get("jira_issue_keys")):
+        jkey = (subject_val or active_ctx["jira_issue_keys"][0]).upper()
+        active_jira_keys.append(jkey)
+        extra_terms = [jkey]
+        ext = ExternalSourceDocument.objects.filter(
+            project=project,
+            source_type=ExternalSourceType.JIRA_ISSUE,
+            external_id=f"jira:{jkey}",
+        ).first()
+        if ext is not None:
+            meta = (ext.parsed_payload or {}).get("source_metadata") or {}
+            summary = str(meta.get("summary") or ext.title or "").strip()
+            desc = str(meta.get("description") or "")
+            if summary:
+                extra_terms.append(summary[:180])
+            anchors = extract_technical_search_anchors(f"{summary}\n{desc}", limit=8)
+            extra_terms.extend(anchors)
+            notes.append(f"Active Jira Issue in conversation: {jkey} ({summary[:120]})")
+        else:
+            notes.append(f"Active Jira Issue in conversation: {jkey}")
+
+        add_str = " ".join(t for t in extra_terms if t and t.lower() not in rewritten.lower())
+        if add_str:
+            rewritten = f"{rewritten} {add_str}".strip()
+
+    elif subject_kind == "pr" or (not subject_kind and active_ctx.get("pr_numbers")):
+        pr_num = str(subject_val or active_ctx["pr_numbers"][0])
+        pr_tag = f"PR #{pr_num}"
+        if pr_tag.lower() not in rewritten.lower():
+            rewritten = f"{rewritten} {pr_tag}".strip()
+        notes.append(f"Active PR in conversation: {pr_tag}")
+
+    elif subject_kind == "issue" or (not subject_kind and active_ctx.get("issue_numbers")):
+        iss_num = str(subject_val or active_ctx["issue_numbers"][0])
+        iss_tag = f"Issue #{iss_num}"
+        if iss_tag.lower() not in rewritten.lower():
+            rewritten = f"{rewritten} {iss_tag}".strip()
+        notes.append(f"Active Issue in conversation: {iss_tag}")
+
+    elif subject_kind == "commit" or (not subject_kind and active_ctx.get("shas")):
+        sha_tag = str(subject_val or active_ctx["shas"][0])
+        if sha_tag.lower() not in rewritten.lower():
+            rewritten = f"{rewritten} {sha_tag}".strip()
+        notes.append(f"Active commit in conversation: {sha_tag}")
+
+    elif subject_kind == "file" or active_ctx.get("file_paths"):
+        raw_fpath = str(subject_val or active_ctx["file_paths"][0])
+        resolved_full = next(
+            (
+                fp
+                for fp in (active_ctx.get("file_paths") or [])
+                if "/" in fp
+                and (fp.lower() == raw_fpath.lower() or fp.lower().endswith(f"/{raw_fpath.lstrip('/').lower()}"))
+            ),
+            raw_fpath,
+        )
+        fpath = resolved_full
+        active_file_targets.append(fpath)
+        if fpath.lower() not in rewritten.lower():
+            rewritten = f"{rewritten} {fpath}".strip()
+        notes.append(f"Active file in conversation: {fpath}")
+
+    else:
+        # Pure conceptual multi-turn follow-up without named file/PR/Jira: carry technical anchors from last turn
+        recent_text = " ".join(t.get("content") or "" for t in history_turns[-2:])
+        anchors = extract_technical_search_anchors(recent_text, limit=6)
+        add_str = " ".join(a for a in anchors if a.lower() not in rewritten.lower())
+        if add_str:
+            rewritten = f"{rewritten} {add_str}".strip()
+            notes.append(f"Carried technical topic from prior turn: {', '.join(anchors[:4])}")
+
+    return {
+        "carry_active_context": carry,
+        "retrieval_query": rewritten,
+        "carried_notes": notes,
+        "active_jira_keys": active_jira_keys or list(active_ctx.get("jira_issue_keys") or []),
+        "active_file_targets": active_file_targets,
     }
 
 

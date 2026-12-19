@@ -159,3 +159,92 @@ class SourceFile(models.Model):
 
     def __str__(self) -> str:
         return f"{self.repository.repository_identifier}:{self.file_path}"
+
+
+class JiraConnection(models.Model):
+    """Stores encrypted per-user Jira credentials (API Token or Data Center PAT) for a Jira site."""
+
+    class AuthType(models.TextChoices):
+        AUTO = "auto", "Auto"
+        BASIC = "basic", "Email + API Token (Jira Cloud)"
+        BEARER = "bearer", "Personal Access Token (Jira Server / DC)"
+        NONE = "none", "Public / No Auth"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.CASCADE,
+        related_name="jira_connections",
+    )
+    base_url = models.URLField(max_length=255)
+    auth_type = models.CharField(
+        max_length=16,
+        choices=AuthType.choices,
+        default=AuthType.AUTO,
+    )
+    user_email = models.EmailField(max_length=255, blank=True, default="")
+    display_name = models.CharField(max_length=255, blank=True, default="")
+    encrypted_api_token = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "ingestion_jira_connection"
+        ordering = ["-updated_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["user", "base_url"],
+                name="unique_user_jira_base_url",
+            )
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.user.email} -> {self.base_url} ({self.auth_type})"
+
+
+class JiraSyncSource(models.Model):
+    """Tracks Jira links (issue, project, or JQL URLs) connected and synced into a project."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    project = models.ForeignKey(
+        Project,
+        on_delete=models.CASCADE,
+        related_name="jira_sources",
+    )
+    connected_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        related_name="connected_jira_sources",
+    )
+    source_key = models.CharField(max_length=255)
+    source_url = models.URLField(max_length=1000)
+    base_url = models.URLField(max_length=255)
+    target_type = models.CharField(max_length=32, default="issue")
+    issue_key = models.CharField(max_length=64, blank=True, default="", db_index=True)
+    project_key = models.CharField(max_length=64, blank=True, default="", db_index=True)
+    jql = models.TextField(blank=True, default="")
+    synced_issue_keys = models.JSONField(default=list, blank=True)
+    issues_synced_count = models.PositiveIntegerField(default=0)
+    connection_status = models.CharField(
+        max_length=32,
+        choices=ConnectionStatus.choices,
+        default=ConnectionStatus.PENDING,
+    )
+    last_error = models.TextField(blank=True, default="")
+    last_synced_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "ingestion_jira_sync_source"
+        ordering = ["-updated_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["project", "source_key"],
+                name="unique_project_jira_source_key",
+            )
+        ]
+
+    def __str__(self) -> str:
+        return f"Jira:{self.source_key} ({self.project.name})"

@@ -54,6 +54,18 @@ class SoftwareRecordChunker(BaseChunkingStrategy):
         ]
         if meta.get("labels"):
             overview_lines.append(f"Labels: {', '.join(meta['labels'])}")
+        if meta.get("components"):
+            overview_lines.append(f"Components: {', '.join(meta['components'])}")
+        if meta.get("fix_versions"):
+            overview_lines.append(f"Fix Versions: {', '.join(meta['fix_versions'])}")
+        if meta.get("parent_key"):
+            overview_lines.append(f"Parent Issue: {meta['parent_key']}")
+        if meta.get("issue_links"):
+            overview_lines.append(f"Linked Issues: {'; '.join(meta['issue_links'][:10])}")
+        if meta.get("assignee") or meta.get("reporter"):
+            overview_lines.append(
+                f"Assignee: {meta.get('assignee') or 'Unassigned'} | Reporter: {meta.get('reporter') or 'Unknown'}"
+            )
         if meta.get("source_url"):
             overview_lines.append(f"URL: {meta['source_url']}")
         if meta.get("updated_at") or meta.get("created_at"):
@@ -71,6 +83,7 @@ class SoftwareRecordChunker(BaseChunkingStrategy):
             "issue_status": meta.get("issue_status", ""),
             "priority": meta.get("priority", ""),
             "labels": meta.get("labels") or [],
+            "components": meta.get("components") or [],
             "headings": [f"{issue_key}: {summary}"],
             "created_at": meta.get("created_at", ""),
             "updated_at": meta.get("updated_at", ""),
@@ -85,7 +98,7 @@ class SoftwareRecordChunker(BaseChunkingStrategy):
             token_counter=token_counter,
             content=overview_text
             if token_counter.count_tokens(overview_text) <= config.max_tokens
-            else "\n".join(overview_text.splitlines()[:8]),
+            else "\n".join(overview_text.splitlines()[:10]),
             symbol_key=f"jira:{issue_key}:overview",
             start_line=1,
             end_line=total_lines,
@@ -131,31 +144,46 @@ class SoftwareRecordChunker(BaseChunkingStrategy):
             body = str(comment.get("body") or "").strip()
             if not body:
                 continue
-            c_text = (
+            c_header = (
                 f"Jira Comment on {issue_key} by {comment.get('author', 'unknown')} "
-                f"({comment.get('created_at', '')}):\n{body}"
+                f"({comment.get('created_at', '')}):"
             )
-            chunks.append(
-                build_canonical_chunk(
-                    document=document,
+            c_text = f"{c_header}\n{body}"
+            if token_counter.count_tokens(c_text) <= config.max_tokens:
+                comment_parts = [(1, total_lines, c_text, f"jira:{issue_key}:comment:{c_idx}")]
+            else:
+                windows = split_single_block_by_token_window(
+                    lines=body.splitlines(),
+                    start_line=1,
                     config=config,
                     token_counter=token_counter,
-                    content=c_text,
-                    symbol_key=f"jira:{issue_key}:comment:{c_idx}",
-                    start_line=1,
-                    end_line=total_lines,
-                    parent_chunk_id=parent_chunk.chunk_id,
-                    chunker_name=self.name,
-                    metadata={
-                        **common_meta,
-                        "chunk_role": "jira_comment",
-                        "comment_id": str(comment.get("comment_id") or c_idx),
-                        "author": comment.get("author", ""),
-                        "symbol_name": f"{issue_key} comment {c_idx}",
-                        "qualified_name": f"{issue_key} > Comment {c_idx}",
-                    },
                 )
-            )
+                comment_parts = [
+                    (w_s, w_e, f"{c_header}\n{w_t}", f"jira:{issue_key}:comment:{c_idx}:{p_idx}")
+                    for p_idx, (w_s, w_e, w_t) in enumerate(windows, start=1)
+                ]
+            for s_l, e_l, part_text, sym_k in comment_parts:
+                chunks.append(
+                    build_canonical_chunk(
+                        document=document,
+                        config=config,
+                        token_counter=token_counter,
+                        content=part_text,
+                        symbol_key=sym_k,
+                        start_line=s_l,
+                        end_line=e_l,
+                        parent_chunk_id=parent_chunk.chunk_id,
+                        chunker_name=self.name,
+                        metadata={
+                            **common_meta,
+                            "chunk_role": "jira_comment",
+                            "comment_id": str(comment.get("comment_id") or c_idx),
+                            "author": comment.get("author", ""),
+                            "symbol_name": f"{issue_key} comment {c_idx}",
+                            "qualified_name": f"{issue_key} > Comment {c_idx}",
+                        },
+                    )
+                )
         return chunks
 
     def _chunk_pr(
