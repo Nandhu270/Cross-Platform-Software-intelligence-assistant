@@ -6,7 +6,6 @@ import { Alert } from '../common/Alert';
 
 export function JiraIntegrationSection({ projectId, canEdit = false }) {
   const [sources, setSources] = useState([]);
-  const [issues, setIssues] = useState([]);
   const [connections, setConnections] = useState([]);
   const [loading, setLoading] = useState(true);
 
@@ -18,6 +17,7 @@ export function JiraIntegrationSection({ projectId, canEdit = false }) {
 
   const [submitting, setSubmitting] = useState(false);
   const [busySourceId, setBusySourceId] = useState('');
+  const [resyncingAll, setResyncingAll] = useState(false);
   const [error, setError] = useState('');
   const [success, setSuccess] = useState('');
 
@@ -26,7 +26,6 @@ export function JiraIntegrationSection({ projectId, canEdit = false }) {
     try {
       const data = await jiraApi.listProjectSources(projectId);
       setSources(data.sources || []);
-      setIssues(data.issues || []);
       setConnections(data.connections || []);
     } catch (err) {
       setError(extractApiError(err).message);
@@ -78,6 +77,37 @@ export function JiraIntegrationSection({ projectId, canEdit = false }) {
       await loadJiraData().catch(() => null);
     } finally {
       setSubmitting(false);
+    }
+  }
+
+  async function handleResyncAll() {
+    if (sources.length === 0) return;
+    setResyncingAll(true);
+    setError('');
+    setSuccess('');
+    let totalIssues = 0;
+    const failures = [];
+    for (const src of sources) {
+      setBusySourceId(src.id);
+      try {
+        const res = await jiraApi.resyncProjectSource(projectId, src.id);
+        totalIssues += res?.issues_synced?.length ?? res?.source?.issues_synced_count ?? 0;
+      } catch (err) {
+        failures.push(
+          `${src.issue_key || src.project_key || src.target_type}: ${extractApiError(err).message}`
+        );
+      }
+    }
+    setBusySourceId('');
+    setResyncingAll(false);
+    await loadJiraData();
+    if (failures.length > 0) {
+      setError(`Some Jira sources failed to re-sync: ${failures.join('; ')}`);
+    }
+    if (totalIssues > 0 || failures.length < sources.length) {
+      setSuccess(
+        `Re-synced ${sources.length - failures.length}/${sources.length} Jira source${sources.length === 1 ? '' : 's'} (${totalIssues} issue${totalIssues === 1 ? '' : 's'}) and refreshed Knowledge Graph.`
+      );
     }
   }
 
@@ -140,12 +170,24 @@ export function JiraIntegrationSection({ projectId, canEdit = false }) {
           </p>
         </div>
 
-        <Link
-          to={`/projects/${projectId}/chat`}
-          className="rounded-lg border border-indigo-500/40 bg-indigo-950/60 px-3 py-1.5 text-xs font-semibold text-indigo-200 hover:bg-indigo-900/60 transition"
-        >
-          Ask AI about Jira →
-        </Link>
+        <div className="flex flex-wrap items-center gap-2">
+          {canEdit && sources.length > 0 && (
+            <button
+              type="button"
+              onClick={handleResyncAll}
+              disabled={resyncingAll || Boolean(busySourceId)}
+              className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:border-indigo-500/50 hover:bg-slate-700 disabled:opacity-60 transition"
+            >
+              {resyncingAll ? 'Re-syncing All...' : 'Re-sync All'}
+            </button>
+          )}
+          <Link
+            to={`/projects/${projectId}/chat`}
+            className="rounded-lg border border-indigo-500/40 bg-indigo-950/60 px-3 py-1.5 text-xs font-semibold text-indigo-200 hover:bg-indigo-900/60 transition"
+          >
+            Ask AI about Jira →
+          </Link>
+        </div>
       </div>
 
       <Alert variant="error">{error}</Alert>
@@ -296,6 +338,11 @@ export function JiraIntegrationSection({ projectId, canEdit = false }) {
                           {src.connection_status} · {src.issues_synced_count} issue
                           {src.issues_synced_count === 1 ? '' : 's'}
                         </span>
+                        {src.last_synced_at && (
+                          <span className="text-[11px] text-slate-400">
+                            Last synced: {new Date(src.last_synced_at).toLocaleString()}
+                          </span>
+                        )}
                       </div>
                       <a
                         href={src.source_url}
@@ -315,61 +362,21 @@ export function JiraIntegrationSection({ projectId, canEdit = false }) {
                         <button
                           type="button"
                           onClick={() => handleResync(src.id)}
-                          disabled={busySourceId === src.id}
+                          disabled={busySourceId === src.id || resyncingAll}
                           className="rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-indigo-500/50 disabled:opacity-50"
                         >
-                          {busySourceId === src.id ? 'Working...' : 'Re-sync'}
+                          {busySourceId === src.id ? 'Re-syncing...' : 'Re-sync'}
                         </button>
                         <button
                           type="button"
                           onClick={() => handleDeleteSource(src.id)}
-                          disabled={busySourceId === src.id}
+                          disabled={busySourceId === src.id || resyncingAll}
                           className="rounded-lg border border-rose-500/30 bg-rose-950/30 px-3 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-900/40 disabled:opacity-50"
                         >
                           Disconnect
                         </button>
                       </div>
                     )}
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {issues.length > 0 && (
-            <div className="space-y-2">
-              <p className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                Indexed Jira Issues ({issues.length})
-              </p>
-              <div className="max-h-56 space-y-1.5 overflow-y-auto pr-1">
-                {issues.map((issue) => (
-                  <div
-                    key={issue.id}
-                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800/80 bg-slate-950/40 px-3 py-2 text-xs"
-                  >
-                    <div className="min-w-0 flex-1">
-                      <span className="mr-2 font-mono font-semibold text-indigo-300">
-                        {issue.issue_key}
-                      </span>
-                      <span className="text-slate-200">{issue.summary}</span>
-                    </div>
-                    <div className="flex shrink-0 items-center gap-2">
-                      {issue.issue_status && (
-                        <span className="rounded bg-slate-800 px-2 py-0.5 text-[10px] text-slate-300">
-                          {issue.issue_status}
-                        </span>
-                      )}
-                      {issue.source_url && (
-                        <a
-                          href={issue.source_url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="text-[11px] font-medium text-indigo-400 hover:text-indigo-300"
-                        >
-                          Jira ↗
-                        </a>
-                      )}
-                    </div>
                   </div>
                 ))}
               </div>

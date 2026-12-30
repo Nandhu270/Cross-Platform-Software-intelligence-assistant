@@ -134,7 +134,38 @@ def parse_jira_target(raw_input: str, *, default_base_url: str = "") -> ParsedJi
     query = parse_qs(parsed.query or "")
     origin = f"{parsed.scheme.lower()}://{parsed.netloc}"
 
-    # 1. Check ?selectedIssue=KEY-123 (Jira Cloud software boards / backlog / issues view)
+    # 1. Check ?jql=... query FIRST so list/filter URLs that also include &selectedIssue=...
+    # keep the full JQL query rather than collapsing to a single issue.
+    jql_vals = query.get("jql") or []
+    if jql_vals and jql_vals[0].strip():
+        jql_str = jql_vals[0].strip()
+        base_url = _derive_base_url(origin, path)
+        proj_key = ""
+        jql_proj_match = re.search(
+            r'\bproject\s*=\s*"?([A-Z][A-Z0-9_]{1,15})"?\b',
+            jql_str,
+            re.IGNORECASE,
+        )
+        if jql_proj_match:
+            proj_key = jql_proj_match.group(1).upper()
+        else:
+            path_proj_match = re.search(
+                r"/projects/([A-Z][A-Z0-9_]{1,15})(?:/|$)",
+                path,
+                re.IGNORECASE,
+            )
+            if path_proj_match:
+                proj_key = path_proj_match.group(1).upper()
+        return ParsedJiraTarget(
+            base_url=base_url,
+            target_type="jql",
+            issue_key="",
+            project_key=proj_key,
+            jql=jql_str,
+            normalized_url=raw,
+        )
+
+    # 2. Check ?selectedIssue=KEY-123 (Jira Cloud software boards / backlog / issues view without ?jql=)
     selected_issues = query.get("selectedIssue") or query.get("selectedissue") or []
     for candidate in selected_issues:
         m = JIRA_ISSUE_KEY_RE.fullmatch(candidate.strip().upper())
@@ -151,7 +182,7 @@ def parse_jira_target(raw_input: str, *, default_base_url: str = "") -> ParsedJi
                 normalized_url=f"{base_url}/browse/{issue_key}",
             )
 
-    # 2. Check explicit /browse/KEY-123 or /issues/KEY-123 (with optional subpath like /jira/browse/...)
+    # 3. Check explicit /browse/KEY-123 or /issues/KEY-123 (with optional subpath like /jira/browse/...)
     issue_match = re.search(
         r"(?P<prefix>.*?)/(?:browse|issues)/(?P<key>[A-Z][A-Z0-9_]{1,15}-\d{1,7})(?:[/?#].*)?$",
         path,
@@ -169,20 +200,6 @@ def parse_jira_target(raw_input: str, *, default_base_url: str = "") -> ParsedJi
             project_key=project_key,
             jql=f'key = "{issue_key}"',
             normalized_url=f"{base_url}/browse/{issue_key}",
-        )
-
-    # 3. Check ?jql=... query
-    jql_vals = query.get("jql") or []
-    if jql_vals and jql_vals[0].strip():
-        jql_str = jql_vals[0].strip()
-        base_url = _derive_base_url(origin, path)
-        return ParsedJiraTarget(
-            base_url=base_url,
-            target_type="jql",
-            issue_key="",
-            project_key="",
-            jql=jql_str,
-            normalized_url=raw,
         )
 
     # 4. Check project URL: /jira/software/projects/KEY/... or /projects/KEY/...

@@ -984,3 +984,190 @@ def test_multiturn_jira_followup_with_typo_fetches_missing_files_from_github(mon
     turn3_prompt = captured_prompts[-1]["messages"][-1]["content"]
     assert "Question:\nExplain how JWT token authentication works in this project" in turn3_prompt
     assert "Active Jira Issue(s): DHIS2-22801" not in turn3_prompt
+
+
+def test_parse_jira_target_prefers_jql_over_selected_issue():
+    url = (
+        "https://dhis2.atlassian.net/jira/software/c/projects/DHIS2/list"
+        "?jql=project%20%3D%20DHIS2%20ORDER%20BY%20created%20DESC"
+        "&selectedIssue=DHIS2-22874&issueViewVariant=modern"
+    )
+    target = parse_jira_target(url)
+    assert target.target_type == "jql"
+    assert target.base_url == "https://dhis2.atlassian.net"
+    assert target.project_key == "DHIS2"
+    assert target.issue_key == ""
+    assert target.jql == "project = DHIS2 ORDER BY created DESC"
+
+
+def test_detect_jira_recency_intent_and_timestamp_sorting():
+    from apps.assistant.services.jira_impact_service import detect_jira_recency_intent
+    from apps.ingestion.services.jira_service import parse_jira_timestamp
+
+    assert detect_jira_recency_intent("Give me the top recently created issue in jira") == "created"
+    assert detect_jira_recency_intent("What is the newest jira ticket?") == "created"
+    assert detect_jira_recency_intent("Show recently updated Jira issues") == "updated"
+    assert detect_jira_recency_intent("What is the latest GitHub PR?") is None
+    assert detect_jira_recency_intent("Summarize DHIS2-22801") is None
+
+    # Compact +0100 offsets must parse cleanly to UTC
+    dt_old = parse_jira_timestamp("2026-12-15T12:28:17.912+0100")
+    dt_new = parse_jira_timestamp("2026-12-29T18:00:00.000+00:00")
+    assert dt_old is not None and dt_new is not None and dt_new > dt_old
+
+
+@pytest.mark.django_db
+def test_live_jira_recency_query_fetches_newest_created_issue(monkeypatch, settings):
+    settings.INGESTION_AUTO_INDEX_ON_SYNC = True
+    settings.GROQ_API_KEY = "gsk_test"
+    settings.GROQ_MODEL = "openai/gpt-oss-20b"
+
+    qdrant_client = QdrantClient(":memory:")
+    qdrant = QdrantService(
+        url="http://localhost:6333",
+        api_key="",
+        collection_name="gridlink",
+        dense_dim=1024,
+        client=qdrant_client,
+    )
+    qdrant.ensure_collection(allow_create=True)
+    embedder = EmbeddingService(
+        dense_provider=JiraDeterministicEmbedder(),
+        sparse_encoder=CodeAwareSparseEncoder(),
+    )
+    monkeypatch.setattr(hybrid_search_service, "get_embedding_service", lambda: embedder)
+    monkeypatch.setattr(hybrid_search_service, "get_qdrant_service", lambda: qdrant)
+    monkeypatch.setattr(indexing_service, "get_embedding_service", lambda: embedder)
+    monkeypatch.setattr(indexing_service, "get_qdrant_service", lambda: qdrant)
+
+    user = User.objects.create_user(email="recency@example.com", password="StrongPassword123!")
+    org = Organization.objects.create(name="DHIS Recency", slug="dhis-recency", owner=user)
+    Membership.objects.create(user=user, organization=org, role=OrganizationRole.OWNER)
+    project = Project.objects.create(organization=org, name="DHIS2 Tracker", created_by=user)
+
+    # Existing synced JiraSource pointing at DHIS2
+    JiraSyncSource.objects.create(
+        project=project,
+        connected_by=user,
+        source_key="https://dhis2.atlassian.net::project::DHIS2",
+        source_url="https://dhis2.atlassian.net/jira/software/projects/DHIS2/issues",
+        base_url="https://dhis2.atlassian.net",
+        target_type="project",
+        project_key="DHIS2",
+        jql='project = "DHIS2" ORDER BY updated DESC',
+        synced_issue_keys=["DHIS2-22764"],
+        issues_synced_count=1,
+        connection_status="synced",
+    )
+
+    # Seed stale older issue (created Dec 15, updated Dec 30 — later UPDATED than new issue!)
+    ingest_external_source(
+        user=user,
+        project_id=project.id,
+        source_type=ExternalSourceType.JIRA_ISSUE,
+        external_id="jira:DHIS2-22764",
+        file_path="jira/DHIS2-22764.json",
+        title="DHIS2-22764: Old visualization title bug",
+        source_url="https://dhis2.atlassian.net/browse/DHIS2-22764",
+        source_timestamp="2026-12-30T05:00:00+00:00",
+        raw_bytes=json.dumps(
+            {
+                "key": "DHIS2-22764",
+                "id": "22764",
+                "fields": {
+                    "summary": "Old visualization title bug",
+                    "description": "Translated name missing.",
+                    "status": {"name": "Need Product Input"},
+                    "priority": {"name": "No Priority"},
+                    "issuetype": {"name": "Bug"},
+                    "created": "2026-12-15T12:28:17.912+0100",
+                    "updated": "2026-12-30T05:00:00.000+0000",
+                },
+            }
+        ).encode("utf-8"),
+        auto_index=True,
+        extra_metadata={"issue_key": "DHIS2-22764"},
+        embedding_service=embedder,
+        qdrant_service=qdrant,
+    )
+
+    captured_jql = []
+
+    def mock_jira_search(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/search/jql"):
+            body = json.loads(request.content.decode("utf-8"))
+            captured_jql.append(body.get("jql", ""))
+            return httpx.Response(
+                200,
+                json={
+                    "issues": [
+                        {
+                            "key": "DHIS2-22874",
+                            "id": "22874",
+                            "fields": {
+                                "summary": "Newly created issue 16 hours ago",
+                                "description": "Fresh bug filed yesterday.",
+                                "status": {"name": "Open"},
+                                "priority": {"name": "Medium"},
+                                "issuetype": {"name": "Bug"},
+                                "created": "2026-12-29T18:00:00.000+0000",
+                                "updated": "2026-12-29T18:10:00.000+0000",
+                                "comment": {"comments": []},
+                            },
+                        }
+                    ],
+                    "isLast": True,
+                },
+            )
+        return httpx.Response(404, json={})
+
+    mock_http = httpx.Client(transport=httpx.MockTransport(mock_jira_search))
+    monkeypatch.setattr(
+        "apps.assistant.services.jira_impact_service.JiraClient",
+        lambda **kwargs: JiraClient(**kwargs, client=mock_http),
+    )
+
+    captured_prompts = []
+
+    def groq_handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode("utf-8"))
+        captured_prompts.append(payload)
+        return httpx.Response(
+            200,
+            json={
+                "model": "openai/gpt-oss-20b",
+                "choices": [{"message": {"content": "Observed in [C1]: DHIS2-22874 is the newest created issue."}}],
+                "usage": {"prompt_tokens": 180, "completion_tokens": 30, "total_tokens": 210},
+            },
+        )
+
+    monkeypatch.setattr(
+        "apps.assistant.services.rag_service.get_configured_llm_provider",
+        lambda: GroqLLMProvider(
+            api_key="gsk_test",
+            base_url="https://api.groq.com/openai/v1",
+            model="openai/gpt-oss-20b",
+            http_client=httpx.Client(transport=httpx.MockTransport(groq_handler)),
+        ),
+    )
+
+    api = APIClient()
+    api.force_authenticate(user=user)
+    res = api.post(
+        f"/api/assistant/projects/{project.id}/chat/",
+        {"question": "Give me the top recently created issue in jira"},
+        format="json",
+    )
+    assert res.status_code == 201
+    assert captured_jql == ['project = "DHIS2" ORDER BY created DESC']
+    assert ExternalSourceDocument.objects.filter(
+        project=project,
+        source_type=ExternalSourceType.JIRA_ISSUE,
+        external_id="jira:DHIS2-22874",
+    ).exists()
+
+    prompt_text = captured_prompts[-1]["messages"][-1]["content"]
+    assert "Latest Jira Issues Ordered by `created` DESC" in prompt_text
+    # DHIS2-22874 must appear as rank #1 BEFORE DHIS2-22764 even though DHIS2-22764 has a newer updated timestamp
+    assert prompt_text.index("1. DHIS2-22874") < prompt_text.index("2. DHIS2-22764")
+    assert "[C1] jira/DHIS2-22874.json" in prompt_text

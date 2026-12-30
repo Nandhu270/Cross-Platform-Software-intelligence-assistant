@@ -4,6 +4,7 @@ import { ingestionApi } from '../api/ingestionApi';
 import { projectApi } from '../api/projectApi';
 import { Alert } from '../components/common/Alert';
 import { LoadingSpinner } from '../components/common/LoadingSpinner';
+import { JiraIntegrationSection } from '../components/jira/JiraIntegrationSection';
 import { AppLayout } from '../components/layout/AppLayout';
 import { ProjectForm } from '../components/projects/ProjectForm';
 import { RepositoryList } from '../components/repositories/RepositoryList';
@@ -145,6 +146,8 @@ export function ProjectDetailPage() {
               </div>
               <RepositoryList repositories={repositories} />
             </section>
+
+            <JiraIntegrationSection projectId={project.id} canEdit={canEdit} />
 
             {canEdit && (
               <section className="rounded-2xl border border-slate-800 bg-slate-900/70 p-6 space-y-4">

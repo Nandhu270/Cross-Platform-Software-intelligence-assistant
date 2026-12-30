@@ -24,7 +24,10 @@ from apps.assistant.services.github_ondemand_service import (
     resolve_file_targets_from_conversation,
     wants_full_code_display,
 )
-from apps.assistant.services.jira_impact_service import lookup_jira_and_impact_evidence
+from apps.assistant.services.jira_impact_service import (
+    detect_jira_recency_intent,
+    lookup_jira_and_impact_evidence,
+)
 from apps.ingestion.models import Repository
 from apps.knowledge_base.services import hybrid_search_service
 from apps.knowledge_base.services.embedding_service import EmbeddingService
@@ -753,9 +756,15 @@ def process_project_query(
         or q_intents["shas"]
         or q_intents["branches"]
     )
+    is_jira_recency_q = bool(
+        not q_jira_keys
+        and not q_jira_urls
+        and detect_jira_recency_intent(normalized_question)
+    )
     is_repo_wide_query = bool(
         is_direct_contrib_q
         or is_contrib_followup
+        or is_jira_recency_q
         or q_intents["wants_ci"]
         or q_intents["wants_security"]
         or q_intents["wants_collaborators"]

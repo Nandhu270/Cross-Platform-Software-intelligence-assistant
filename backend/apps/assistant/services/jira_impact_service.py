@@ -16,7 +16,10 @@ from apps.ingestion.models import JiraSyncSource, Repository, RepositoryProvider
 from apps.ingestion.services.github_auth_service import get_user_github_token
 from apps.ingestion.services.github_context_service import normalize_pr_payload
 from apps.ingestion.services.jira_auth_service import resolve_jira_credentials
-from apps.ingestion.services.jira_service import ingest_jira_issue_payloads
+from apps.ingestion.services.jira_service import (
+    ingest_jira_issue_payloads,
+    sort_jira_docs_by_timestamp,
+)
 from apps.knowledge_base.models import (
     CacheTier,
     DocumentChunk,
@@ -88,6 +91,141 @@ _CLASS_STOPWORDS = frozenset(
 # Bounded in-memory cache of repository tree paths per (repo_id, ref) to avoid repeated tree calls.
 _TREE_PATH_CACHE: OrderedDict[tuple[str, str], list[str]] = OrderedDict()
 _TREE_CACHE_MAX = 12
+
+
+_JIRA_RECENCY_RE = re.compile(
+    r"\b(recent(?:ly)?|latest|newest|most\s+recent|top\s+recent|last|fresh)\b.{0,45}\b(jira|issues?|tickets?|bugs?)\b"
+    r"|\b(jira|issues?|tickets?|bugs?)\b.{0,35}\b(recent(?:ly)?|latest|newest|created\s+last|just\s+created|today|yesterday)\b",
+    re.IGNORECASE,
+)
+_JIRA_CREATED_SORT_RE = re.compile(
+    r"\b(created|opened|filed|raised|reported|logged|new|newest)\b",
+    re.IGNORECASE,
+)
+_JIRA_MENTION_RE = re.compile(r"\b(jira|ticket|tickets)\b", re.IGNORECASE)
+
+
+def detect_jira_recency_intent(question: str) -> str | None:
+    """Return 'created' or 'updated' when the user asks for the latest/recent Jira issues."""
+    q = (question or "").strip()
+    if not q or not _JIRA_RECENCY_RE.search(q):
+        return None
+    # Guard against stealing GitHub PR/issue queries unless Jira is explicitly mentioned or no GitHub cue exists
+    low = q.lower()
+    if ("github" in low or "pull request" in low or " pr " in f" {low} ") and not _JIRA_MENTION_RE.search(q):
+        return None
+    if _JIRA_CREATED_SORT_RE.search(q):
+        return "created"
+    return "updated"
+
+
+def _resolve_jira_base_and_project_key(*, user, project) -> tuple[str, str]:
+    """Resolve the active Jira site base URL and project key from synced sources or user config."""
+    sources = list(JiraSyncSource.objects.filter(project=project).order_by("-last_synced_at", "-updated_at"))
+    for src in sources:
+        if src.base_url:
+            proj_key = (src.project_key or "").strip().upper()
+            if not proj_key and src.issue_key and "-" in src.issue_key:
+                proj_key = src.issue_key.split("-", 1)[0].upper()
+            if not proj_key and src.jql:
+                m = re.search(r'\bproject\s*=\s*"?([A-Z][A-Z0-9_]{1,15})"?\b', src.jql, re.IGNORECASE)
+                if m:
+                    proj_key = m.group(1).upper()
+            if proj_key:
+                return src.base_url.rstrip("/"), proj_key
+    if sources and sources[0].base_url:
+        return sources[0].base_url.rstrip("/"), (sources[0].project_key or "").strip().upper()
+
+    existing_jira = (
+        ExternalSourceDocument.objects.filter(
+            project=project,
+            source_type=ExternalSourceType.JIRA_ISSUE,
+        )
+        .order_by("-source_timestamp", "-updated_at")
+        .first()
+    )
+    if existing_jira is not None:
+        base_url = ""
+        proj_key = ""
+        if existing_jira.source_url:
+            try:
+                parsed = parse_jira_target(existing_jira.source_url)
+                base_url = parsed.base_url
+                proj_key = parsed.project_key
+            except InvalidJiraUrlError:
+                pass
+        meta = (existing_jira.parsed_payload or {}).get("source_metadata") or {}
+        if not proj_key:
+            proj_key = str(meta.get("jira_project_key") or "").strip().upper()
+        if not proj_key:
+            ikey = str(meta.get("issue_key") or existing_jira.external_id.removeprefix("jira:")).upper()
+            if "-" in ikey:
+                proj_key = ikey.split("-", 1)[0]
+        if base_url:
+            return base_url.rstrip("/"), proj_key
+
+    creds = resolve_jira_credentials(user=user, base_url="")
+    return creds.get("base_url", "").rstrip("/"), ""
+
+
+def _fetch_recent_jira_issues_ondemand(
+    *,
+    user,
+    project,
+    sort_field: str = "created",
+    limit: int = 5,
+    embedding_service: EmbeddingService,
+    qdrant_service: QdrantService,
+) -> tuple[list[str], list[str], bool]:
+    """Run a live Jira JQL query ordered by created/updated DESC and cache results in Tier-2."""
+    base_url, project_key = _resolve_jira_base_and_project_key(user=user, project=project)
+    if not base_url:
+        return [], [
+            "No Jira site URL is configured for this project yet. "
+            "Connect a Jira source or paste a Jira URL to fetch live issues."
+        ], False
+
+    safe_sort = "created" if sort_field == "created" else "updated"
+    jql = (
+        f'project = "{project_key}" ORDER BY {safe_sort} DESC'
+        if project_key
+        else f"ORDER BY {safe_sort} DESC"
+    )
+    creds = resolve_jira_credentials(user=user, base_url=base_url)
+    client = JiraClient(
+        base_url=base_url,
+        email=creds.get("email", ""),
+        api_token=creds.get("api_token", ""),
+        auth_type=creds.get("auth_type", "auto"),
+        timeout_seconds=getattr(settings, "JIRA_REQUEST_TIMEOUT_SECONDS", 20),
+    )
+    try:
+        raw_issues = client.search_issues(jql=jql, max_results=max(1, min(limit, 10)))
+    except JiraClientError as exc:
+        logger.warning("Live Jira recency lookup (%s) failed: %s", jql, exc)
+        return [], [f"Live Jira lookup (`{jql}`) at {base_url} failed: {exc}"], False
+    finally:
+        client.close()
+
+    if not raw_issues:
+        return [], [f"Live Jira lookup (`{jql}`) at {base_url} returned no issues."], False
+
+    ingested = ingest_jira_issue_payloads(
+        user=user,
+        project=project,
+        issue_payloads=raw_issues,
+        base_url=base_url,
+        cache_tier=CacheTier.ON_DEMAND,
+        auto_index=True,
+        embedding_service=embedding_service,
+        qdrant_service=qdrant_service,
+    )
+    fetched_keys = [item["issue_key"] for item in ingested if item.get("issue_key")]
+    note = (
+        f"Fetched live top {len(fetched_keys)} Jira issue(s) from {base_url} "
+        f"using `{jql}`: {', '.join(fetched_keys)}."
+    )
+    return fetched_keys, [note], bool(fetched_keys)
 
 
 def is_change_impact_question(question: str) -> bool:
@@ -475,6 +613,12 @@ def _chunk_row_to_rag_hit(c: DocumentChunk, *, project, score: float, via_graph:
             "issue_key": meta.get("issue_key", ""),
             "pr_number": meta.get("pr_number", ""),
             "commit_sha": meta.get("commit_sha", ""),
+            "timestamp": str(
+                meta.get("timestamp")
+                or meta.get("jira_updated_at")
+                or meta.get("jira_created_at")
+                or ""
+            ),
             "content": c.content,
         },
     }
@@ -723,8 +867,14 @@ def lookup_jira_and_impact_evidence(
         key_to_url.setdefault(k, "")
 
     impact_requested = is_change_impact_question(question)
+    recency_sort = (
+        detect_jira_recency_intent(question)
+        if not key_to_url
+        else None
+    )
     # Activate active conversation Jira key whenever carried_from_context OR change-impact/issue phrasing matches
-    if not key_to_url and active_jira_keys and (
+    # (never override a fresh "latest/recently created Jira issue" query with an older conversation issue!)
+    if not key_to_url and not recency_sort and active_jira_keys and (
         carried_from_context
         or impact_requested
         or "issue" in (question or "").lower()
@@ -734,20 +884,68 @@ def lookup_jira_and_impact_evidence(
         for k in active_jira_keys[:2]:
             key_to_url.setdefault(k.upper(), "")
 
-    synced_jira_docs = list(
+    graph_mutated = False
+    live_recency_keys: list[str] = []
+    if recency_sort:
+        live_recency_keys, recency_notes, recency_mutated = _fetch_recent_jira_issues_ondemand(
+            user=user,
+            project=project,
+            sort_field=recency_sort,
+            limit=5,
+            embedding_service=embedding_service,
+            qdrant_service=qdrant_service,
+        )
+        notes.extend(recency_notes)
+        graph_mutated = graph_mutated or recency_mutated
+
+    all_jira_docs = list(
         ExternalSourceDocument.objects.filter(
             project=project,
             source_type=ExternalSourceType.JIRA_ISSUE,
-        ).order_by("-source_timestamp", "-updated_at")[:20]
+        )
     )
+    sort_field_for_docs = recency_sort or "updated"
+    synced_jira_docs = sort_jira_docs_by_timestamp(
+        all_jira_docs,
+        field=sort_field_for_docs,
+    )[:20]
 
-    if not key_to_url and impact_requested and len(synced_jira_docs) == 1:
+    if recency_sort and synced_jira_docs:
+        top_keys = [
+            str(((d.parsed_payload or {}).get("source_metadata") or {}).get("issue_key") or d.external_id.removeprefix("jira:")).upper()
+            for d in synced_jira_docs[:5]
+        ]
+        # Guarantee the newest Jira issues (by real created/updated timestamp) are ranked first in extra_hits
+        for rank_idx, doc in enumerate(synced_jira_docs[:3]):
+            doc_chunks = list(
+                DocumentChunk.objects.filter(
+                    project=project,
+                    external_source=doc,
+                )
+                .select_related("external_source", "repository", "parsed_document")
+                .order_by("start_line")[:4]
+            )
+            # Use >1.0 priority so deterministic created/updated recency always outranks RRF (<=1.0)
+            base_score = 1.05 - (rank_idx * 0.01)
+            for c in doc_chunks:
+                role = str((c.metadata or {}).get("chunk_role") or "").lower()
+                score = base_score if role == "jira_issue_overview" else (base_score - 0.002)
+                extra_hits.append(_chunk_row_to_rag_hit(c, project=project, score=round(score, 5)))
+        if live_recency_keys:
+            key_to_url_display = live_recency_keys[:5]
+        else:
+            key_to_url_display = top_keys
+        # Ensure we cite the ordered recency summary clearly in prompt context
+        notes.append(
+            f"Jira issues sorted deterministically by `{sort_field_for_docs}` DESC: {', '.join(key_to_url_display)}."
+        )
+
+    if not key_to_url and not recency_sort and impact_requested and len(synced_jira_docs) == 1:
         only_meta = (synced_jira_docs[0].parsed_payload or {}).get("source_metadata") or {}
         only_key = str(only_meta.get("issue_key") or synced_jira_docs[0].external_id.removeprefix("jira:")).upper()
         if only_key:
             key_to_url[only_key] = ""
 
-    graph_mutated = False
     if key_to_url:
         _, jira_notes, jira_mutated = _fetch_missing_jira_issues_ondemand(
             user=user,
@@ -796,8 +994,10 @@ def lookup_jira_and_impact_evidence(
 
     # Jira-driven On-Demand GitHub Code Fetch & Tier-2 Qdrant Cache (e.g. DorisSqlBuilder, AnalyticsTable)
     q_low = (question or "").lower()
-    wants_code_or_fix = impact_requested or carried_from_context or bool(
-        re.search(r"\b(change|changes|fix|file|files|code|class|method|implement|modify|update|pr|commit|test|tests|root\s+cause)\b", q_low)
+    wants_code_or_fix = (not recency_sort) and (
+        impact_requested or carried_from_context or bool(
+            re.search(r"\b(change|changes|fix|file|files|code|class|method|implement|modify|update|pr|commit|test|tests|root\s+cause)\b", q_low)
+        )
     )
     if target_docs and wants_code_or_fix:
         code_hints = _extract_jira_code_hints(target_docs)
@@ -823,16 +1023,31 @@ def lookup_jira_and_impact_evidence(
     if synced_jira_docs:
         target_ids = {d.id for d in target_docs}
         ordered_synced = [*target_docs, *[d for d in synced_jira_docs if d.id not in target_ids]]
-        total_synced_count = ExternalSourceDocument.objects.filter(
-            project=project,
-            source_type=ExternalSourceType.JIRA_ISSUE,
-        ).count()
-        jira_list_str = "; ".join(
-            f"{str(((d.parsed_payload or {}).get('source_metadata') or {}).get('issue_key') or d.external_id.removeprefix('jira:')).upper()} "
-            f"({((d.parsed_payload or {}).get('source_metadata') or {}).get('issue_status') or 'synced'}): {d.title[:90]}"
-            for d in ordered_synced[:10]
-        )
-        jira_context_lines.append(f"Synced Jira Issues in Project ({total_synced_count}): {jira_list_str}")
+        total_synced_count = len(all_jira_docs)
+        if recency_sort:
+            header_label = "created" if recency_sort == "created" else "updated"
+            ranked_lines = []
+            for idx, d in enumerate(ordered_synced[:5], start=1):
+                meta = (d.parsed_payload or {}).get("source_metadata") or {}
+                ikey = str(meta.get("issue_key") or d.external_id.removeprefix("jira:")).upper()
+                ranked_lines.append(
+                    f"  {idx}. {ikey} | created={meta.get('created_at') or 'unknown'} | "
+                    f"updated={meta.get('updated_at') or 'unknown'} | "
+                    f"status={meta.get('issue_status') or 'synced'} | "
+                    f"priority={meta.get('priority') or 'unknown'} | "
+                    f"{d.title[:100]}"
+                )
+            jira_context_lines.append(
+                f"Latest Jira Issues Ordered by `{header_label}` DESC (live+synced pool={total_synced_count}):\n"
+                + "\n".join(ranked_lines)
+            )
+        else:
+            jira_list_str = "; ".join(
+                f"{str(((d.parsed_payload or {}).get('source_metadata') or {}).get('issue_key') or d.external_id.removeprefix('jira:')).upper()} "
+                f"({((d.parsed_payload or {}).get('source_metadata') or {}).get('issue_status') or 'synced'}): {d.title[:90]}"
+                for d in ordered_synced[:10]
+            )
+            jira_context_lines.append(f"Synced Jira Issues in Project ({total_synced_count}): {jira_list_str}")
 
     if active_keys and (impact_requested or carried_from_context or target_docs):
         existing_hit_ids = {

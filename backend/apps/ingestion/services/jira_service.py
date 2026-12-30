@@ -79,6 +79,56 @@ def serialize_jira_sync_source(src: JiraSyncSource) -> dict:
     }
 
 
+def parse_jira_timestamp(raw_ts: str | None):
+    """Parse Jira ISO-8601 timestamps (including +0100 / Z offsets) into UTC datetimes."""
+    from datetime import datetime, timezone as dt_timezone
+
+    cleaned = str(raw_ts or "").strip()
+    if not cleaned:
+        return None
+    # Normalize trailing Z and compact offsets like +0100 -> +01:00 for Python fromisoformat
+    if cleaned.endswith("Z"):
+        cleaned = f"{cleaned[:-1]}+00:00"
+    elif len(cleaned) >= 5 and cleaned[-5] in {"+", "-"} and cleaned[-2:].isdigit() and cleaned[-4:-2].isdigit():
+        cleaned = f"{cleaned[:-2]}:{cleaned[-2:]}"
+    try:
+        dt = datetime.fromisoformat(cleaned)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=dt_timezone.utc)
+    return dt.astimezone(dt_timezone.utc)
+
+
+def get_jira_doc_timestamp(ext: ExternalSourceDocument, *, field: str = "created"):
+    """Extract parsed UTC created or updated timestamp for an ExternalSourceDocument Jira record."""
+    meta = (ext.parsed_payload or {}).get("source_metadata") or {}
+    if field == "created":
+        raw = meta.get("created_at") or meta.get("updated_at")
+    else:
+        raw = meta.get("updated_at") or meta.get("created_at")
+    parsed = parse_jira_timestamp(raw)
+    if parsed is not None:
+        return parsed
+    return ext.source_timestamp or ext.updated_at
+
+
+def sort_jira_docs_by_timestamp(
+    docs: list[ExternalSourceDocument],
+    *,
+    field: str = "created",
+) -> list[ExternalSourceDocument]:
+    """Deterministically sort Jira ExternalSourceDocument records newest-first by created or updated."""
+    from datetime import datetime, timezone as dt_timezone
+
+    epoch = datetime(1970, 1, 1, tzinfo=dt_timezone.utc)
+    return sorted(
+        docs,
+        key=lambda d: get_jira_doc_timestamp(d, field=field) or epoch,
+        reverse=True,
+    )
+
+
 def serialize_synced_jira_issue(ext: ExternalSourceDocument) -> dict:
     """Serialize an ingested Jira issue document without exposing internal tokens."""
     meta = (ext.parsed_payload or {}).get("source_metadata") or {}
@@ -93,6 +143,8 @@ def serialize_synced_jira_issue(ext: ExternalSourceDocument) -> dict:
         "issue_type": str(meta.get("issue_type") or ""),
         "labels": list(meta.get("labels") or []),
         "source_url": ext.source_url,
+        "created_at": str(meta.get("created_at") or ""),
+        "jira_updated_at": str(meta.get("updated_at") or ""),
         "source_timestamp": ext.source_timestamp.isoformat() if ext.source_timestamp else "",
         "updated_at": ext.updated_at.isoformat() if ext.updated_at else "",
     }
@@ -240,7 +292,8 @@ def ingest_jira_issue_payloads(
 
         summary = str(fields.get("summary") or fields.get("title") or issue_key).strip()
         desc_text = extract_adf_text(fields.get("description"))
-        updated_str = str(fields.get("updated") or fields.get("created") or "").strip()
+        created_str = str(fields.get("created") or "").strip()
+        updated_str = str(fields.get("updated") or created_str).strip()
         issue_url = str(
             raw_issue.get("url")
             or (f"{base_url.rstrip('/')}/browse/{issue_key}" if base_url else "")
@@ -272,6 +325,8 @@ def ingest_jira_issue_payloads(
             extra_metadata={
                 "issue_key": issue_key,
                 "jira_base_url": base_url.rstrip("/") if base_url else "",
+                "jira_created_at": created_str,
+                "jira_updated_at": updated_str,
             },
             embedding_service=embedding_service,
             qdrant_service=qdrant_service,
